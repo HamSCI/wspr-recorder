@@ -99,6 +99,24 @@ class DecodeRequest:
 PeriodCompleteCallback = Callable[[DecodeRequest], None]
 
 
+def _stream_break(quality) -> Optional[str]:
+    """Why this delivery breaks the stream's line, or None when it continues
+    it.  ka9q-python 3.31 marks the first delivery of a new epoch
+    (``epoch_start``, ``epoch_reason``); the first epoch of a stream
+    (``start``) is no break.  ka9q-python 3.30 has no epochs: there the
+    break shows as a STREAM_INTERRUPTION gap, and the delivery carrying it
+    starts at the first packet after the break."""
+    if getattr(quality, "epoch_start", False):
+        reason = getattr(quality, "epoch_reason", "") or ""
+        if reason and reason != "start":
+            return reason
+    for gap in getattr(quality, "batch_gaps", None) or ():
+        source = getattr(gap, "source", None)
+        if getattr(source, "value", source) == "stream_interruption":
+            return "stream_interruption"
+    return None
+
+
 @dataclass
 class BandRecorderStats:
     """Statistics for a band recorder."""
@@ -109,6 +127,9 @@ class BandRecorderStats:
     gaps_filled_samples: int = 0
     periods_emitted: int = 0
     sequence_errors: int = 0
+    # Deliveries that broke the stream's line: a new epoch (ka9q-python
+    # 3.31) or a STREAM_INTERRUPTION gap (3.30).  Each one re-syncs.
+    stream_breaks: int = 0
 
     # Latest StreamQuality snapshot (captured on every on_samples call).
     # Exposes resequencer-level ground truth for drift diagnosis.
@@ -132,6 +153,7 @@ class BandRecorderStats:
             "gaps_filled_samples": self.gaps_filled_samples,
             "periods_emitted": self.periods_emitted,
             "sequence_errors": self.sequence_errors,
+            "stream_breaks": self.stream_breaks,
             "stream_quality": {
                 "total_samples_delivered": self.sq_total_samples_delivered,
                 "total_samples_expected": self.sq_total_samples_expected,
@@ -335,6 +357,19 @@ class BandRecorder:
         n = len(samples)
         if n == 0:
             return
+
+        # A delivery that does not continue the last one: the ring's count
+        # no longer names the stream's samples, and every later slot would
+        # land late by the missing span.  Start over at the next clean minute.
+        why = _stream_break(quality)
+        if why is not None and self._initialized:
+            logger.warning(
+                f"{self.band_name}: stream broke ({why}); "
+                f"re-syncing at the next clean minute"
+            )
+            breaks = self.stats.stream_breaks
+            self.reset()                      # reset() starts fresh stats
+            self.stats.stream_breaks = breaks + 1
 
         self.stats.samples_received += n
 
