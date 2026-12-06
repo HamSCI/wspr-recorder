@@ -140,9 +140,11 @@ high = 1700
 #
 # Each [[band]] section defines a frequency and its decode modes.
 # Available modes: W2 (WSPR-2), F2 (FST4W-120), F5 (FST4W-300),
-#                  F15 (FST4W-900), F30 (FST4W-1800)
+#                  F15 (FST4W-900), F30 (FST4W-1800), W15 (WSPR-15)
 #
-# W2 and F2 share the same 2-minute window (one WAV serves both decoders).
+# W2 and F2 share the same 2-minute window (one WAV serves both decoders);
+# F15 and W15 share the 15-minute window the same way.  W15 is decoded by
+# wsprd -m, F15 by jt9.
 # Longer FST4W modes require more memory per band (ring buffer is
 # float32 to preserve dynamic range; int16 conversion + per-period peak
 # normalization happens at WAV-write time).

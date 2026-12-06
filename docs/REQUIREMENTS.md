@@ -134,7 +134,7 @@ audit consumers (`smd verifier`, `smd watch wspr`).
   peak-normalize float32→int16 at WAV-write time (recording `int16_scale` /
   `float32_peak` in the sidecar), and write `.wav` + `.json` pairs **atomically**
   (`.tmp`→rename) under `/dev/shm/wspr-recorder/<band>/`.
-- `WSP-F-004` `[DOC]` ✅ SHALL support the five decode cadences W2/F2/F5/F15/F30,
+- `WSP-F-004` `[DOC]` ✅ SHALL support the decode modes W2/F2/F5/F15/F30/W15,
   collapsing W2+F2 onto one shared 2-minute WAV and emitting one WAV per distinct
   period when cadences coincide (`_Ps.wav` suffix).
 - `WSP-F-005` `[CODE]` ✅ SHALL auto-clean the tmpfs spool by `max_file_age_minutes`

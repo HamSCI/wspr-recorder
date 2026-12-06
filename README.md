@@ -102,7 +102,7 @@ callback boundary, regardless of wire encoding), maintains one float32
 ring buffer per configured band sized to that band's longest decode
 period plus 120 s headroom, detects minute boundaries via a
 timing-aware sync strategy (RTP-clock, wall-clock, or fallback), slices
-the ring at epoch-aligned period boundaries (W2, F2, F5, F15, F30),
+the ring at epoch-aligned period boundaries (W2, F2, F5, F15, F30, W15),
 peak-normalizes float32 → int16 at WAV-write time, and emits `.wav` +
 `.json` sidecar pairs under `/dev/shm/wspr-recorder/<band>/`
 atomically.  The recorder skips a band that lies above the radiod's

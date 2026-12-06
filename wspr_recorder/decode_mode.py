@@ -1,18 +1,19 @@
 """
 Decode mode definitions and scheduling for wspr-recorder.
 
-Defines the five WSPR/FST4W decode modes, their periods, and logic
+Defines the six WSPR/FST4W decode modes, their periods, and logic
 for determining which modes complete at a given minute boundary.
 
 Epoch alignment (all start times are UTC minute-of-epoch):
 
   W2, F2   120 s    abs_minute % 2  == 0   :00, :02, :04, …, :58
   F5       300 s    abs_minute % 5  == 0   :00, :05, :10, :15, …, :55
-  F15      900 s    abs_minute % 15 == 0   :00, :15, :30, :45
+  F15, W15 900 s    abs_minute % 15 == 0   :00, :15, :30, :45
   F30     1800 s    abs_minute % 30 == 0   :00, :30
 
 W2 and F2 are epoch-aligned identically and share the same 2-minute
 window — one WAV serves both decoders (see group_modes_by_period).
+F15 and W15 share the 15-minute window the same way.
 
 All four cadences coincide at :00 every hour, and at :30. At :15 and
 :45, all cadences except F30 coincide. In those simultaneous-emission
@@ -32,6 +33,7 @@ class DecodeMode(Enum):
     F5 = "F5"      # FST4W-300,   300s, decoded by jt9 --fst4w
     F15 = "F15"    # FST4W-900,   900s, decoded by jt9 --fst4w
     F30 = "F30"    # FST4W-1800, 1800s, decoded by jt9 --fst4w
+    W15 = "W15"    # WSPR-15,     900s, decoded by wsprd -m (shares F15's WAV)
 
 
 # The modes themselves -- period, wsprnet code, wsprdaemon code -- are
@@ -39,7 +41,7 @@ class DecodeMode(Enum):
 DECODE_MODE_PERIODS: dict[DecodeMode, int] = {
     m: wspr_modes.BY_NAME[m.value].period_s for m in DecodeMode}
 
-# wsprdaemon pkt_mode (2, 3, 6, 16, 31): the legacy code ALL_WSPR.TXT
+# wsprdaemon pkt_mode (2, 3, 6, 16, 31, 15): the legacy code ALL_WSPR.TXT
 # and the wsprdaemon tar carry.  wsprnet.org's code differs; the wsprnet
 # transport translates by name.
 DECODE_MODE_PKT_MODES: dict[DecodeMode, int] = {

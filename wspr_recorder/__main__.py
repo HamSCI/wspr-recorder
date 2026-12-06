@@ -811,10 +811,9 @@ class WsprRecorder:
                             radiod_id=radiod_id, cycle_key=cycle_key,
                         )
                     else:
-                        spots = runner.decode_fst4w(
-                            decoder_wav,
-                            period=request.period_seconds,
-                            mode=mode,
+                        # FST4W by jt9; WSPR-15 by wsprd -m (decode_mode).
+                        spots = runner.decode_mode(
+                            mode, decoder_wav,
                             cycle_start=request.start_wallclock.timestamp(),
                         )
                 except Exception as exc:

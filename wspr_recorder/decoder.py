@@ -198,7 +198,7 @@ class RawSpot:
     nhardmin: int = 0
     cycles: int = 0
     metric: float = 0.0
-    pkt_mode: int = 2       # wsprdaemon code: 2=W2, 3=F2, 6=F5, 16=F15, 31=F30
+    pkt_mode: int = 2       # wsprdaemon code: 2=W2, 3=F2, 6=F5, 16=F15, 31=F30, 15=W15
     spreading: Optional[float] = None
     hash22: Optional[int] = None  # numeric hash if unresolved type-3
 
@@ -221,6 +221,7 @@ class DecoderRunner:
         wsprd_spread_path: Optional[str] = None,
         jt9_path: str = "jt9",
         carrier_archive: Optional[CarrierArchive] = None,
+        wspr15: bool = False,
     ):
         self.band_name = band_name
         self.frequency_hz = frequency_hz
@@ -233,6 +234,10 @@ class DecoderRunner:
         # None: no carrier archive, and the decoder command lines are
         # exactly what they were before it existed.
         self.carrier_archive = carrier_archive
+        # True on the WSPR-15 runner decode_wspr15 builds: wsprd -m, in a
+        # directory of its own.
+        self.wspr15 = wspr15
+        self._wspr15_runner: Optional["DecoderRunner"] = None
 
         # Ensure work directory exists
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -271,7 +276,45 @@ class DecoderRunner:
         finally:
             # p2 first: the -n (spreading) pass's carrier wins, as its spot
             # does in _merge_wspr_passes.
-            self._file_carriers([p2, p1], "W2", wav_path, cycle_start)
+            self._file_carriers([p2, p1], self._wsprd_mode.value, wav_path,
+                                cycle_start)
+
+    @property
+    def _wsprd_mode(self) -> DecodeMode:
+        """The mode this runner's wsprd decodes: W2, or W15 under -m."""
+        return DecodeMode.W15 if self.wspr15 else DecodeMode.W2
+
+    def decode_wspr15(self, wav_path: Path,
+                      cycle_start: Optional[float] = None) -> List[RawSpot]:
+        """Decode a WSPR-15 WAV (900 s, F15's slice) with ``wsprd -m``.
+
+        A band's W2 and W15 decodes fall due together at :00/:15/:30/:45 and
+        run at once.  wsprd appends to ALL_WSPR.TXT in its working
+        directory, and each decode takes the lines added since it started,
+        so in one directory each would read the other's spots as its own.
+        W15 therefore decodes in ``<work_dir>/wspr15`` with its own
+        ALL_WSPR.TXT and hashtable.txt.
+        """
+        if self._wspr15_runner is None:
+            self._wspr15_runner = DecoderRunner(
+                band_name=self.band_name, frequency_hz=self.frequency_hz,
+                work_dir=self.work_dir / "wspr15",
+                callsign_db=self.callsign_db, wsprd_path=self.wsprd_path,
+                wsprd_spread_path=self.wsprd_spread_path,
+                jt9_path=self.jt9_path, carrier_archive=self.carrier_archive,
+                wspr15=True)
+        return self._wspr15_runner.decode_wspr(wav_path, cycle_start)
+
+    def decode_mode(self, mode: DecodeMode, wav_path: Path,
+                    cycle_start: Optional[float] = None) -> List[RawSpot]:
+        """Decode one mode's WAV with the decoder that mode needs."""
+        if mode == DecodeMode.W2:
+            return self.decode_wspr(wav_path, cycle_start=cycle_start)
+        if mode == DecodeMode.W15:
+            return self.decode_wspr15(wav_path, cycle_start=cycle_start)
+        from .decode_mode import DECODE_MODE_PERIODS
+        return self.decode_fst4w(wav_path, period=DECODE_MODE_PERIODS[mode],
+                                 mode=mode, cycle_start=cycle_start)
 
     def _decode_wspr(self, wav_path: Path, cycle_start: Optional[float],
                      carrier_p1: Optional[Path] = None,
@@ -285,7 +328,8 @@ class DecoderRunner:
         4. Merge: for each TX call, prefer spot with spreading data, then best SNR
         5. Ingest new callsigns into CallsignDB
 
-        Returns merged spots with pkt_mode=2 (WSPR-2).
+        Returns merged spots with pkt_mode=2 (WSPR-2), or 15 on the
+        WSPR-15 runner.
         """
         # Per operator decision 2026-05-19: don't feed CallsignDB into
         # wsprd's hashtable.  wsprd maintains its own per-band
@@ -330,7 +374,7 @@ class DecoderRunner:
 
         # Set pkt_mode
         for s in merged:
-            s.pkt_mode = DECODE_MODE_PKT_MODES[DecodeMode.W2]
+            s.pkt_mode = DECODE_MODE_PKT_MODES[self._wsprd_mode]
 
         # Ingest new callsigns
         calls_grids = [
@@ -347,7 +391,10 @@ class DecoderRunner:
         # Truncate ALL_WSPR.TXT if too large
         self._truncate_all_wspr()
 
-        self._record_health("W2", 120, cycle_start, _t0, killed=bool(_killed))
+        from .decode_mode import DECODE_MODE_PERIODS
+        self._record_health(self._wsprd_mode.value,
+                            DECODE_MODE_PERIODS[self._wsprd_mode],
+                            cycle_start, _t0, killed=bool(_killed))
         return merged
 
     def decode_fst4w(self, wav_path: Path, period: int,
@@ -576,13 +623,11 @@ class DecoderRunner:
         if DecodeMode.W2 in modes:
             all_spots.extend(self.decode_wspr(wav_path))
 
-        # FST4W modes
-        from .decode_mode import DECODE_MODE_PERIODS
+        # FST4W modes, and WSPR-15
         for mode in modes:
             if mode == DecodeMode.W2:
                 continue
-            period = DECODE_MODE_PERIODS[mode]
-            all_spots.extend(self.decode_fst4w(wav_path, period, mode))
+            all_spots.extend(self.decode_mode(mode, wav_path))
 
         return all_spots
 
@@ -598,9 +643,13 @@ class DecoderRunner:
         all_wspr_path = self.work_dir / "ALL_WSPR.TXT"
         prev_lines = self._count_lines(all_wspr_path)
 
-        cmd = [
-            wsprd_bin,
-            "-c",           # write .c2 file (for noise measurement)
+        cmd = [wsprd_bin]
+        if self.wspr15:
+            # WSPR-15.  No -c: the .c2 file feeds the W2 noise reading only.
+            cmd.append("-m")
+        else:
+            cmd.append("-c")   # write .c2 file (for noise measurement)
+        cmd += [
             "-C", "500",    # hash table size
             "-o", "4",      # subtraction passes
             "-d",           # deep search
@@ -617,7 +666,10 @@ class DecoderRunner:
 
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=120,
+                cmd, capture_output=True, text=True,
+                # WSPR-15 holds 8x WSPR-2's audio, and is not racing a
+                # 2-minute cycle.
+                timeout=LONG_DECODE_TIMEOUT_S if self.wspr15 else 120,
                 cwd=str(self.work_dir),
             )
         except subprocess.TimeoutExpired:

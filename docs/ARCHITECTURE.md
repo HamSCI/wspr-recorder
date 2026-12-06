@@ -82,7 +82,7 @@ wspr_recorder/
   receiver_manager.py  # ensure_channel loop, ChannelSink, MultiStream wiring
   band_recorder.py     # BandRecorder, DecodeRequest, GapEvent, stats
   ring_buffer.py       # float32 circular buffer, MinuteMark tracking
-  decode_mode.py       # W2/F2/F5/F15/F30 cadence, modes_completing_at_minute
+  decode_mode.py       # W2/F2/F5/F15/F30/W15 cadence, modes_completing_at_minute
   sync_strategy.py     # RtpSyncStrategy, ClockSyncStrategy, FallbackSyncStrategy
   timing_service.py    # chrony/hf-timestd status, TimingMetadata, strategy factory
   (timing authority: hamsci_dsp.timing — shared with psk/meteor/mag)

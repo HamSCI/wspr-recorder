@@ -120,7 +120,7 @@ radiod RTP stream (12kHz, wire encoding configurable — default f32)
 
 The `spot_processor.py` module (a separate 34-field enhancer) is not on this path; the SpotSink writes `RawSpot` instances straight to the canonical `hamsci_sink` row shape, and downstream geodesy is computed by the uploader's wsprdaemon transport.
 
-### Five Decode Modes
+### Six Decode Modes
 
 | Mode | Period | Decoder | Fires when | Start minutes within an hour |
 |------|--------|---------|------------|-------------------------------|
@@ -129,8 +129,9 @@ The `spot_processor.py` module (a separate 34-field enhancer) is not on this pat
 | F5 (FST4W-300) | 300 s | jt9 --fst4w | `abs_minute % 5 == 0` | :00, :05, :10, :15, …, :55 |
 | F15 (FST4W-900) | 900 s | jt9 --fst4w | `abs_minute % 15 == 0` | :00, :15, :30, :45 |
 | F30 (FST4W-1800) | 1800 s | jt9 --fst4w | `abs_minute % 30 == 0` | :00, :30 |
+| W15 (WSPR-15) | 900 s | wsprd -m | `abs_minute % 15 == 0` (shares WAV with F15) | :00, :15, :30, :45 |
 
-All boundaries are epoch-aligned in UTC (`unix_timestamp % period == 0`). Modes are configurable per band via `[[band]]` sections in config.toml. W2 and F2 are epoch-aligned identically and share one 2-minute WAV per cycle — `group_modes_by_period` collapses them so one file feeds both decoders.
+All boundaries are epoch-aligned in UTC (`unix_timestamp % period == 0`). Modes are configurable per band via `[[band]]` sections in config.toml. W2 and F2 are epoch-aligned identically and share one 2-minute WAV per cycle — `group_modes_by_period` collapses them so one file feeds both decoders; F15 and W15 share the 900 s WAV the same way. W15 decodes in `.phase2/wspr15/`, its own ALL_WSPR.TXT and hashtable: it runs at the same moment as the band's W2 decode, and two wsprd runs appending to one ALL_WSPR.TXT would each read the other's spots as new (sigmond#118, G3ZIL).
 
 **Simultaneous emissions.** All four cadences coincide at :00 every hour, and at :30. At :15 and :45, every cadence except F30 coincides. At those ticks, `BandRecorder._on_minute_boundary` dispatches one `DecodeRequest` per distinct period, each producing its own WAV named with the `_Ps.wav` suffix (`_120`, `_300`, `_900`, `_1800`).
 

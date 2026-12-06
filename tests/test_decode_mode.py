@@ -23,10 +23,10 @@ class TestDecodeModeConstants:
 
     def test_pkt_modes_are_wsprdaemons_codes(self):
         assert {m.value: c for m, c in DECODE_MODE_PKT_MODES.items()} == {
-            "W2": 2, "F2": 3, "F5": 6, "F15": 16, "F30": 31}
+            "W2": 2, "F2": 3, "F5": 6, "F15": 16, "F30": 31, "W15": 15}
 
     def test_valid_mode_strings(self):
-        assert VALID_MODE_STRINGS == {"W2", "F2", "F5", "F15", "F30"}
+        assert VALID_MODE_STRINGS == {"W2", "F2", "F5", "F15", "F30", "W15"}
 
     def test_w2_f2_share_period(self):
         assert DECODE_MODE_PERIODS[DecodeMode.W2] == DECODE_MODE_PERIODS[DecodeMode.F2] == 120
@@ -184,7 +184,7 @@ class TestGroupModesByPeriod:
         assert DecodeMode.W2 in result[120]
         assert DecodeMode.F2 in result[120]
         assert result[300] == [DecodeMode.F5]
-        assert result[900] == [DecodeMode.F15]
+        assert result[900] == [DecodeMode.F15, DecodeMode.W15]
         assert result[1800] == [DecodeMode.F30]
 
     def test_empty(self):
