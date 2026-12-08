@@ -301,6 +301,14 @@ class BandRecorder:
             1, int(os.environ.get("WSPR_ABS_DIVERGENCE_AFTER", "2")))
         self._abs_div_strikes = 0
         self._abs_div_faults = 0
+        # First-slot tolerance: radiod's live mapping puts a freshly synced
+        # band's anchor sample within ms of the minute it synced on.  A slot
+        # that starts up to this far BEFORE the anchor is still harvested,
+        # its window starting at the anchor (WB7ABP 2026-12-08: anchors
+        # +1..3 ms past 01:46:00 rounded the first W2 slot up to 01:48 and
+        # silently lost the 01:46 cycle on 15 of 17 bands).
+        self._first_slot_tol_sec = float(
+            os.environ.get("WSPR_FIRST_SLOT_TOL_SEC", "1.0"))
         self._last_abs_divergence_sec = 0.0
         # Radiod RTP↔GPS offset-stability monitor (operator insight
         # 2026-06-05): once radiod starts, the GPSDO sample stream fixes the
@@ -739,16 +747,25 @@ class BandRecorder:
         for period_sec, modes in periods_to_emit.items():
             n_samples = period_sec * sr
             nxt = self._slot_next_utc.get(period_sec)
+            tol_samples = round(self._first_slot_tol_sec * sr)
             if nxt is None:
-                # First clean slot-start at/after the anchor.
-                nxt = math.ceil(anchor_utc_now / period_sec) * period_sec
+                # First clean slot-start at/after the anchor, allowing for
+                # the anchor reading a few ms past the minute it synced on.
+                nxt = math.ceil(
+                    (anchor_utc_now - self._first_slot_tol_sec) / period_sec
+                ) * period_sec
 
             while True:
                 start_off = round((nxt - anchor_utc_now) * sr)
                 if start_off < 0:
-                    # Slot started before we anchored — can't recover it.
-                    nxt += period_sec
-                    continue
+                    if start_off >= -tol_samples:
+                        # Started a hair before the anchor: take the window
+                        # from the anchor (the ring holds nothing earlier).
+                        start_off = 0
+                    else:
+                        # Slot started before we anchored — can't recover it.
+                        nxt += period_sec
+                        continue
                 if leading_off < start_off + n_samples:
                     # Slot's audio hasn't fully arrived yet.
                     break
