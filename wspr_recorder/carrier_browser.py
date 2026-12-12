@@ -41,6 +41,7 @@ files: /file?path=REL.
 from __future__ import annotations
 
 import argparse
+import gzip
 import ipaddress
 import json
 import logging
@@ -90,6 +91,13 @@ LEGACY_SINK = "/var/lib/sigmond/sink.db"
 STATE_SINK = "/var/lib/hs-uploader/sink.db"
 # Requests served at once; more get 503 (the page makes a handful).
 MAX_CONCURRENT = 8
+# A day's /api/compare (about 1.7 MB of JSON, 300 KB gzipped) is kept this
+# long; the warm thread rebuilds today's every WARM_EVERY_S, so a visitor
+# gets a finished day instead of waiting for new files to be measured.
+COMPARE_FRESH_S = 90.0
+WARM_EVERY_S = 60.0
+COMPARE_DAYS_KEPT = 4
+GZIP_MIN_BYTES = 1024
 
 
 def _under(root: str, path: str) -> bool:
@@ -671,6 +679,61 @@ def _env_list(v: Optional[str]) -> List[str]:
     return [x.strip() for x in (v or "").replace(" ", ",").split(",") if x.strip()]
 
 
+class DayCache:
+    """Each day's /api/compare as encoded JSON and its gzip, kept
+    COMPARE_FRESH_S; concurrent requests for a stale day share one build.
+    ``warm()`` rebuilds today's so the page seldom waits for one."""
+
+    def __init__(self, fresh_s: float = COMPARE_FRESH_S, keep: int = COMPARE_DAYS_KEPT):
+        self.fresh_s = fresh_s
+        self.keep = keep
+        self._d: "OrderedDict[str, Tuple[float, bytes, bytes]]" = OrderedDict()
+        self._lock = threading.Lock()
+        self._flight = SingleFlight()
+
+    @staticmethod
+    def encode(obj) -> Tuple[bytes, bytes]:
+        raw = json.dumps(_finite(obj), allow_nan=False, separators=(",", ":")).encode()
+        return raw, gzip.compress(raw, 6)
+
+    def get(self, date: str, build) -> Tuple[bytes, bytes]:
+        with self._lock:
+            hit = self._d.get(date)
+            if hit and time.monotonic() - hit[0] < self.fresh_s:
+                self._d.move_to_end(date)
+                return hit[1], hit[2]
+        return self._flight.do(date, lambda: self._build(date, build))
+
+    def _build(self, date: str, build) -> Tuple[bytes, bytes]:
+        raw, gz = self.encode(build(date))
+        with self._lock:
+            self._d[date] = (time.monotonic(), raw, gz)
+            self._d.move_to_end(date)
+            while len(self._d) > self.keep:
+                self._d.popitem(last=False)
+        return raw, gz
+
+    def warm(self, date: str, build) -> None:
+        self._flight.do(date, lambda: self._build(date, build))
+
+
+def start_warm(srv, every_s: float = WARM_EVERY_S) -> threading.Thread:
+    """Rebuild today's comparison every `every_s` in the background (each file is
+    measured once; srv.cache keeps the results)."""
+    def loop():
+        while True:
+            date = datetime.now(timezone.utc).strftime("%Y%m%d")
+            try:
+                srv.days.warm(date, lambda d: compare(srv.root, d, srv.wwv, srv.cache,
+                                                      srv.call, noise=srv.noise))
+            except Exception:                         # noqa: BLE001 -- keep warming
+                logger.warning("carrier browser: warming %s failed", date, exc_info=True)
+            time.sleep(every_s)
+    t = threading.Thread(target=loop, name="carrier-browser-warm", daemon=True)
+    t.start()
+    return t
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "carrier-browser"
     sys_version = ""
@@ -678,9 +741,24 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def send(self, code, body, ctype="application/json", extra=None):
+    def _gzip_ok(self) -> bool:
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+    def send(self, code, body, ctype="application/json", extra=None, gz=None):
+        """`gz`: the body already gzipped (a cached day), used if the client
+        accepts gzip; otherwise a text body over GZIP_MIN_BYTES is gzipped
+        here.  The page's day is 1.7 MB of JSON: through the RAC relay
+        gzip is most of the wait."""
         if isinstance(body, str):
             body = body.encode()
+        extra = dict(extra or {})
+        if self._gzip_ok() and not ctype.startswith("audio/"):
+            if gz is None and len(body) >= GZIP_MIN_BYTES:
+                gz = gzip.compress(body, 6)
+            if gz is not None:
+                body = gz
+                extra["Content-Encoding"] = "gzip"
+        extra.setdefault("Vary", "Accept-Encoding")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -730,10 +808,9 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/compare":
                 if not _DATE.fullmatch(q.get("date", "")):
                     return self.json({"error": "date"}, 400)
-                date = q["date"]
-                return self.json(srv.flight.do(
-                    date, lambda: compare(root, date, srv.wwv, srv.cache, srv.call,
-                                          noise=srv.noise)))
+                raw, gz = srv.days.get(q["date"], lambda d: compare(
+                    root, d, srv.wwv, srv.cache, srv.call, noise=srv.noise))
+                return self.send(200, raw, gz=gz)
             if u.path == "/api/cycle":
                 if not (_DATE.fullmatch(q.get("date", "")) and _HHMM.fullmatch(q.get("hhmm", ""))
                         and _BAND.fullmatch(q.get("band", ""))):
@@ -794,6 +871,7 @@ def build_server(root, bind: str = DEFAULT_BIND, port: int = DEFAULT_PORT, *,
     srv.noise = noise or NoiseSource()
     srv.cache = CarrierCache()
     srv.flight = SingleFlight()
+    srv.days = DayCache()
     srv.slots = threading.BoundedSemaphore(MAX_CONCURRENT)
     srv.call = call
     return srv
@@ -868,6 +946,7 @@ def main(argv=None) -> int:
     except ValueError as exc:
         print(f"carrier-browser: {exc}", file=sys.stderr, flush=True)
         sys.exit(2)
+    start_warm(srv)
     if not srv.loopback_only:
         print(f"carrier-browser: WARNING: listening on {a.bind}, not loopback: "
               f"anyone who can reach it can read the archive (no authentication)",
@@ -916,6 +995,7 @@ canvas{width:100%;display:block;margin-top:8px}canvas.click{cursor:crosshair}.le
 <span><label for="date">Date (UTC)</label><button id="dprev" title="Day before">&#9664;</button> <select id="date"></select> <button id="dnext" title="Day after">&#9654;</button></span>
 <span id="rxwrap"><label for="crx">Receiver</label><select id="crx"></select></span>
 <span id="unitwrap"><label>Doppler in</label><span class="views" role="group" aria-label="Doppler unit"><button id="uPpb" aria-pressed="true" title="parts per billion of each nominal: the comparison">ppb</button><button id="uHz" aria-pressed="false" title="each signal's offset in Hz from its own nominal">Hz</button></span></span>
+<span id="scalewrap"><label>Scale</label><span class="views" role="group" aria-label="Chart scale"><button id="sFixed" aria-pressed="true" title="Doppler &plusmn;1 Hz; levels 100 dB in 10 dB steps">fixed</button><button id="sAuto" aria-pressed="false" title="fit each chart to its data">auto</button></span></span>
 <span id="status" class="muted"></span>
 </header>
 <section id="compareView" aria-label="WW0WWV against WWV">
@@ -926,6 +1006,7 @@ Doppler is in parts per billion of each nominal frequency, so the two compare di
 On 2.5, 5, 10 and 15 MHz WWVH shares the frequency (<b>WWV+WWVH</b>): the stronger of the two is what is measured, and a single peak may be both blended.
 <b>ppb</b> is the comparison; <b>Hz</b> shows each signal's own offset from its nominal, as other charts do, but Hz at different carrier frequencies do not compare directly.
 Signal levels are dBm at the antenna feed: wsprd's SNR plus the station's calibrated noise floor (wspr-recorder's noise rows, the same calibration as its wsprdaemon noise graphs).
+<b>fixed</b> scale: Doppler &plusmn;1 Hz (in ppb: &plusmn;1 Hz at the WW0WWV band), SNR and dBm over 100 dB with a line every 10 dB; points beyond the scale sit on its edge. <b>auto</b> fits each chart to its data.
 WWV's carrier is searched within &plusmn;1.5 Hz of nominal (dashed lines); a hollow square marks a cycle where WWV may be aliased (WW0WWV outside that window, or WWV near its edge), and no difference is given for it.</p>
 <div id="pairs"></div>
 </section>
@@ -952,7 +1033,7 @@ function num(v,d){const x=Number(v);return v==null||v===""||!isFinite(x)?"":x.to
 function sgn(v,d){const s=num(v,d);return s===""?"?":(Number(v)>0?"+":"")+s;}
 function css(n){return getComputedStyle(document.body).getPropertyValue(n).trim();}
 const COLORS=["#1f6fb5","#d9730d","#2a9d55","#b5341f","#7a4fb5","#8a6d1f","#1f8f9a"];
-let spotsData=[], overlay=[], view="compare", cmp=null, sel={}, unit="ppb";
+let spotsData=[], overlay=[], view="compare", cmp=null, sel={}, unit="ppb", scale="fixed";
 function uKey(){return unit==="hz"?"hz":"ppb";}
 function uLabel(){return unit==="hz"?"Offset, Hz from nominal (each signal its own)":"Doppler, ppb from nominal";}
 async function j(url){const r=await fetch(url);if(!r.ok)throw new Error(url+": "+r.status);return r.json();}
@@ -972,21 +1053,30 @@ function frame(cv,xr,yr,xticks,yl,opts){opts=opts||{};const dpr=window.devicePix
  const g=cv.getContext("2d");g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,W,H);const fg=css("--fg"),mu=css("--muted"),ln=css("--line");
  const L=58,R=10,T=18,B=opts.two?40:30,w=W-L-R,h=H-T-B;g.font="11px system-ui";g.strokeStyle=ln;g.fillStyle=mu;g.lineWidth=1;
  const X=x=>L+(x-xr[0])/(xr[1]-xr[0])*w,Y=y=>T+h-(y-yr[0])/(yr[1]-yr[0])*h;
- for(let i=0;i<=5;i++){const y=yr[0]+(yr[1]-yr[0])*i/5;g.beginPath();g.moveTo(L,Y(y));g.lineTo(L+w,Y(y));g.stroke();g.fillText(+y.toPrecision(3)+"",4,Y(y)+4);}
+ const yt=opts.yt||[0,1,2,3,4,5].map(i=>yr[0]+(yr[1]-yr[0])*i/5);
+ for(const y of yt){g.beginPath();g.moveTo(L,Y(y));g.lineTo(L+w,Y(y));g.stroke();g.fillText(+(+y).toPrecision(3)+"",4,Y(y)+4);}
  for(const t of xticks){const x=X(t[0]);g.beginPath();g.moveTo(x,T);g.lineTo(x,T+h);g.stroke();g.fillText(t[1],x-g.measureText(t[1]).width/2,T+h+13);if(t[2])g.fillText(t[2],x-g.measureText(t[2]).width/2,T+h+26);}
  if(opts.two){g.fillText("UTC",2,T+h+13);g.fillText("PST",2,T+h+26);}else if(opts.xl)g.fillText(opts.xl,L+w/2-g.measureText(opts.xl).width/2,T+h+27);
  if(yr[0]<0&&yr[1]>0){g.strokeStyle=css("--zero");g.beginPath();g.moveTo(L,Y(0));g.lineTo(L+w,Y(0));g.stroke();}
  g.fillStyle=fg;g.fillText(yl,L,12);
- cv._map={xr,L,w};return {g,X,Y,L,T,w,h};}
+ cv._map={xr,L,w};return {g,X,Y,L,T,w,h,yr};}
 function clip(A){A.g.save();A.g.beginPath();A.g.rect(A.L,A.T,A.w,A.h);A.g.clip();}
 function series(A,s){const g=A.g;g.strokeStyle=g.fillStyle=s.color;g.lineWidth=s.lw||1.5;
  if(s.kind==="line"){g.beginPath();let prev=null;for(const p of s.pts){if(p[1]==null){prev=null;continue;}const x=A.X(p[0]),y=A.Y(p[1]);(prev!==null&&(!s.gap||p[0]-prev<=s.gap))?g.lineTo(x,y):g.moveTo(x,y);prev=p[0];}g.stroke();}
  else if(s.kind==="step"){for(const p of s.pts){if(p[2]==null)continue;g.beginPath();g.moveTo(A.X(p[0]),A.Y(p[2]));g.lineTo(A.X(p[1]),A.Y(p[2]));g.stroke();}}
  else if(s.kind==="hline"){g.setLineDash([4,3]);g.beginPath();g.moveTo(A.L,A.Y(s.y));g.lineTo(A.L+A.w,A.Y(s.y));g.stroke();g.setLineDash([]);}
- else{const r=s.r||3;for(const p of s.pts){if(p[1]==null)continue;const x=A.X(p[0]),y=A.Y(p[1]);if(s.kind==="sq")g.fillRect(x-r,y-r,2*r,2*r);else if(s.kind==="hollow")g.strokeRect(x-r,y-r,2*r,2*r);else if(s.kind==="ring"){g.beginPath();g.arc(x,y,r,0,7);g.stroke();}else{g.beginPath();g.arc(x,y,r,0,7);g.fill();}}}}
+ else{const r=s.r||3,lo=Math.min(...A.yr),hi=Math.max(...A.yr);for(const p of s.pts){if(p[1]==null)continue;const x=A.X(p[0]),y=A.Y(Math.max(lo,Math.min(hi,p[1])));if(s.kind==="sq")g.fillRect(x-r,y-r,2*r,2*r);else if(s.kind==="hollow")g.strokeRect(x-r,y-r,2*r,2*r);else if(s.kind==="ring"){g.beginPath();g.arc(x,y,r,0,7);g.stroke();}else{g.beginPath();g.arc(x,y,r,0,7);g.fill();}}}}
 function pct(a,q){if(!a.length)return null;const s=[...a].sort((x,y)=>x-y),i=(s.length-1)*q,lo=Math.floor(i),hi=Math.ceil(i);return s[lo]+(s[hi]-s[lo])*(i-lo);}
 function yrange(vals,minPad,robust){vals=vals.filter(v=>v!=null&&isFinite(v));if(!vals.length)return [-minPad,minPad];
  let lo=robust?pct(vals,0.02):Math.min(...vals),hi=robust?pct(vals,0.98):Math.max(...vals);const p=Math.max(minPad,0.3*(hi-lo));return [lo-p,hi+p];}
+function niceStep(span,n){const r=span/n,p=Math.pow(10,Math.floor(Math.log10(r))),m=r/p;return (m<=1?1:m<=2?2:m<=2.5?2.5:m<=5?5:10)*p;}
+function ticks(yr,step){const t=[];for(let k=Math.ceil(yr[0]/step-1e-9);k*step<=yr[1]+1e-9;k++)t.push(+(k*step).toFixed(9));return t;}
+// Doppler: fixed +/-1 Hz (in ppb, 1 Hz at nominal_hz), else fitted
+function dopScale(vals,nominal,pad){if(scale==="auto"){const yr=yrange(vals,pad,true);return {yr,yt:ticks(yr,niceStep(yr[1]-yr[0],5))};}
+ if(unit==="hz")return {yr:[-1,1],yt:ticks([-1,1],0.2)};const p=1e9/nominal;return {yr:[-p,p],yt:ticks([-p,p],niceStep(2*p,10))};}
+// dB: fixed 100 dB, a line every 10 dB, top at the 10 dB above the highest point (wider only if the data are); else fitted
+function dbScale(vals){vals=vals.filter(v=>v!=null&&isFinite(v));if(scale==="auto"){const yr=yrange(vals,3,false);return {yr,yt:ticks(yr,niceStep(yr[1]-yr[0],5))};}
+ if(!vals.length)return {yr:[-100,0],yt:ticks([-100,0],10)};const top=Math.ceil((Math.max(...vals)+1)/10)*10,bot=Math.min(top-100,Math.floor((Math.min(...vals)-1)/10)*10);return {yr:[bot,top],yt:ticks([bot,top],10)};}
 
 // ---- comparison view ----
 function rxSel(){return $("crx").value;}
@@ -1012,23 +1102,26 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
    +" &middot; WWV searched within &plusmn;"+esc(num(b.wwv_limit_ppb,1))+" ppb (&plusmn;"+esc(b.wwv_limit_hz)+" Hz)"
    +(diffs.length?" &middot; median WW0WWV &minus; WWV "+esc(sgn(pct(diffs,0.5),2))+" ppb over "+esc(diffs.length)+" cycles":"")
    +(nal?' &middot; <span class="warn">WWV may be aliased in '+esc(nal)+" cycle"+(nal===1?"":"s")+"</span> (hollow squares; no difference given)":"")+"</div>"
-   +'<canvas class="click dopc" height="230" aria-label="Doppler over the day"></canvas><canvas class="snrc" height="120" aria-label="SNR over the day"></canvas><canvas class="lvlc" height="130" aria-label="Signal level over the day"></canvas>'
+   +'<canvas class="click dopc" height="300" aria-label="Doppler over the day"></canvas><canvas class="snrc" height="260" aria-label="SNR over the day"></canvas><canvas class="lvlc" height="260" aria-label="Signal level over the day"></canvas>'
    +'<div class="sub">Level: '+(lv.available?"calibration from "+esc(lv.source)+(lv.reason?" &middot; "+esc(lv.reason):""):'<span class="warn">no WW0WWV level</span>: '+esc(lv.reason))+" &middot; WWV: "+esc(lv.wwv||"")+"</div>"
    +'<div class="legend"><span><i class="sw" style="background:'+esc(cw)+'"></i>WW0WWV '+esc(b.band)+' m, whole transmission</span><span><i class="sw" style="background:'+esc(cv)+'"></i>WWV '+esc(b.wwv_mhz)+' MHz, per minute</span></div><div class="drill" hidden></div>';
   box.appendChild(card);
   const dop=card.querySelector(".dopc"),sn=card.querySelector(".snrc");
   card._redraw=()=>{
   const wp=wv.points.filter(p=>p.ok!==false).map(p=>[p.t+30,p[K]]),wbad=wv.points.filter(p=>p.ok===false).map(p=>[p.t+30,p[K]]),w2=wv.points.filter(p=>p.two&&p.ok!==false).map(p=>[p.t+30,p[K+"2"]]),sp=cyc.filter(c=>!c.wwv_alias).map(c=>[c.epoch+60,c[K]]),ap=cyc.filter(c=>c.wwv_alias).map(c=>[c.epoch+60,c[K]]);
-  let A=frame(dop,xr,yrange(wp.map(p=>p[1]).concat(sp.map(p=>p[1]),ap.map(p=>p[1])),unit==="hz"?0.05:5,true),xt,uLabel()+" (dashed: WWV's alias limit)",{two:true});
+  let S=dopScale(wp.map(p=>p[1]).concat(sp.map(p=>p[1]),ap.map(p=>p[1])),b.nominal_hz,unit==="hz"?0.05:5);
+  let A=frame(dop,xr,S.yr,xt,uLabel()+(scale==="fixed"?(unit==="hz"?", \u00b11 Hz":", \u00b11 Hz at "+b.band+" m"):"")+" (dashed: WWV's alias limit)",{two:true,yt:S.yt});
   clip(A);if(lim){series(A,{kind:"hline",y:lim,color:css("--muted"),lw:1});series(A,{kind:"hline",y:-lim,color:css("--muted"),lw:1});}
   series(A,{kind:"dot",pts:wbad,color:css("--zero"),r:1});series(A,{kind:"line",pts:wp,color:cv,gap:180,lw:1.2});series(A,{kind:"dot",pts:wp,color:cv,r:1.2});series(A,{kind:"ring",pts:w2,color:cv,r:2.5});series(A,{kind:"sq",pts:sp,color:cw,r:3});series(A,{kind:"hollow",pts:ap,color:cw,r:3});
   if(sel[b.band])series(A,{kind:"line",pts:[[sel[b.band],-1e9],[sel[b.band],1e9]],color:css("--muted"),lw:1});A.g.restore();
   const ws=wv.points.filter(p=>p.snr!=null).map(p=>[p.t+30,p.snr]),ss=cyc.filter(c=>c.snr_wsprd!=null).map(c=>[c.epoch+60,Number(c.snr_wsprd)]);
-  A=frame(sn,xr,yrange(ws.map(p=>p[1]).concat(ss.map(p=>p[1])),3,false),xt.map(t=>[t[0],"",""]),"SNR, dB: WW0WWV wsprd (2500 Hz); WWV "+(wv.reliable===false?"hf-timestd tick SNR":"carrier peak over median noise (1/60 Hz bins)"),{});
-  clip(A);series(A,{kind:"line",pts:ws,color:cv,gap:180,lw:1});series(A,{kind:"sq",pts:ss,color:cw,r:2.5});A.g.restore();
+  S=dbScale(ws.map(p=>p[1]).concat(ss.map(p=>p[1])));
+  A=frame(sn,xr,S.yr,xt.map(t=>[t[0],"",""]),"SNR, dB: WW0WWV wsprd (2500 Hz, squares); WWV "+(wv.reliable===false?"hf-timestd tick SNR":"carrier peak over median noise (1/60 Hz bins, line)"),{yt:S.yt});
+  clip(A);series(A,{kind:"line",pts:ws,color:cv,gap:180,lw:1.5});series(A,{kind:"sq",pts:ss,color:cw,r:3});A.g.restore();
   const ls=cyc.filter(c=>c.level_dbm!=null).map(c=>[c.epoch+60,c.level_dbm]),ns=cyc.filter(c=>c.noise_dbm_2500!=null).map(c=>[c.epoch+60,c.noise_dbm_2500]);
-  A=frame(card.querySelector(".lvlc"),xr,yrange(ls.map(p=>p[1]).concat(ns.map(p=>p[1])),3,false),xt.map(t=>[t[0],"",""]),"Signal, dBm: WW0WWV (squares); noise floor in 2500 Hz (grey)",{});
-  clip(A);series(A,{kind:"line",pts:ns,color:css("--muted"),gap:600,lw:1});series(A,{kind:"sq",pts:ls,color:cw,r:2.5});A.g.restore();};
+  S=dbScale(ls.map(p=>p[1]).concat(ns.map(p=>p[1])));
+  A=frame(card.querySelector(".lvlc"),xr,S.yr,xt.map(t=>[t[0],"",""]),"Signal, dBm: WW0WWV (squares); noise floor in 2500 Hz (grey)",{yt:S.yt});
+  clip(A);series(A,{kind:"line",pts:ns,color:css("--muted"),gap:600,lw:1.5});series(A,{kind:"sq",pts:ls,color:cw,r:3});A.g.restore();};
   card._redraw();
   dop.onclick=e=>{const m=dop._map,r=dop.getBoundingClientRect(),px=e.clientX-r.left;let best=null,bd=12;
    for(const c of cyc){const x=m.L+(c.epoch+60-m.xr[0])/(m.xr[1]-m.xr[0])*m.w,d=Math.abs(x-px);if(d<bd){bd=d;best=c;}}
@@ -1049,7 +1142,7 @@ async function drill(b,c,card){const el=card.querySelector(".drill");el.hidden=f
   +(d.wwv_hz!=null?" &middot; WWV offset "+esc(sgn(d.wwv_hz*1000,1))+" mHz":"")
   +"<br>WW0WWV level "+(d.level_dbm!=null?"<b>"+esc(num(d.level_dbm,1))+" dBm</b> (wsprd SNR "+esc(sgn(m.snr,0))+" dB + noise "+esc(num(d.noise_dbm_hz,1))+" dBm/Hz, "+esc(d.noise_kind)+", over 2500 Hz)":'<span class="warn">unknown</span> ('+esc((d.levels||{}).reason||"no noise row for this cycle")+")")
   +' &middot; <a href="/file?path='+encodeURIComponent(d.path)+'">download .wav</a> &middot; <a href="#view=spots&date='+esc(d.date)+"&hhmm="+esc(d.hhmm)+'" class="tospots">all spots of this cycle</a></div>'
-  +'<div class="drillgrid"><div><canvas class="dspec" height="200" aria-label="WW0WWV spectrogram"></canvas></div><div><canvas class="dtrack" height="200" aria-label="Doppler track"></canvas><canvas class="dsnr" height="110" aria-label="SNR track"></canvas><canvas class="dlvl" height="110" aria-label="Level track"></canvas>'
+  +'<div class="drillgrid"><div><canvas class="dspec" height="200" aria-label="WW0WWV spectrogram"></canvas></div><div><canvas class="dtrack" height="200" aria-label="Doppler track"></canvas><canvas class="dsnr" height="200" aria-label="SNR track"></canvas><canvas class="dlvl" height="200" aria-label="Level track"></canvas>'
   +'<div class="legend"><span><i class="sw" style="background:'+esc(cw)+'"></i>WW0WWV, '+esc(d.track?d.track.win_s:"")+' s windows every 2 s</span><span><i class="sw" style="background:'+esc(cv)+'"></i>WWV, each minute (60 s spectrum; thin: a second carrier)</span></div></div></div>';
  el.querySelector(".dp").onclick=()=>{if(i>0)drill(b,list[i-1],card);};el.querySelector(".dn").onclick=()=>{if(i>=0&&i<list.length-1)drill(b,list[i+1],card);};
  el.querySelector(".tospots").onclick=e=>{e.preventDefault();showView("spots",d.hhmm);};
@@ -1059,10 +1152,10 @@ async function drill(b,c,card){const el=card.querySelector(".drill");el.hidden=f
  let A=frame(el.querySelector(".dtrack"),xr,yrange(tp.map(p=>p[1]).concat(wm.map(p=>p[2]),wm2.map(p=>p[2])),unit==="hz"?0.03:3,false),xt,uLabel(),{xl:"seconds into the cycle"});
  clip(A);series(A,{kind:"step",pts:wm,color:cv,lw:3});series(A,{kind:"step",pts:wm2,color:cv,lw:1});series(A,{kind:"line",pts:tp,color:cw});series(A,{kind:"dot",pts:tp,color:cw,r:2});if(s[K]!=null)series(A,{kind:"hline",y:s[K],color:cw,lw:1});A.g.restore();
  const ts=(d.track?d.track.points:[]).filter(p=>p.snr!=null).map(p=>[p.t-E,p.snr]),wsn=wv.points.filter(p=>p.t>=E-60&&p.t<E+180).map(p=>[p.t-E,p.t-E+60,p.snr]);
- A=frame(el.querySelector(".dsnr"),xr,yrange(ts.map(p=>p[1]).concat(wsn.map(p=>p[2])),3,false),xt,"SNR, dB",{});
+ let S=dbScale(ts.map(p=>p[1]).concat(wsn.map(p=>p[2])));A=frame(el.querySelector(".dsnr"),xr,S.yr,xt,"SNR, dB",{yt:S.yt});
  clip(A);series(A,{kind:"step",pts:wsn,color:cv,lw:3});series(A,{kind:"line",pts:ts,color:cw});A.g.restore();
  const tl=(d.track?d.track.points:[]).filter(p=>p.level_dbm!=null).map(p=>[p.t-E,p.level_dbm]),n25=d.noise_dbm_2500;
- A=frame(el.querySelector(".dlvl"),xr,yrange(tl.map(p=>p[1]).concat(n25!=null?[n25]:[]),3,false),xt,tl.length?"Signal, dBm (window SNR + noise); grey: noise in 2500 Hz":"Signal, dBm: no noise row for this cycle",{});
+ S=dbScale(tl.map(p=>p[1]).concat(n25!=null?[n25]:[]));A=frame(el.querySelector(".dlvl"),xr,S.yr,xt,tl.length?"Signal, dBm (window SNR + noise); grey: noise in 2500 Hz":"Signal, dBm: no noise row for this cycle",{yt:S.yt});
  clip(A);if(n25!=null)series(A,{kind:"hline",y:n25,color:css("--muted"),lw:1});series(A,{kind:"line",pts:tl,color:cw});A.g.restore();
  try{const buf=await (await fetch("/file?path="+encodeURIComponent(d.path))).arrayBuffer();const cr=parseWav(buf);const rf=(m.dial_mhz!=null&&m.ref_hz!=null)?m.dial_mhz*1e6+m.ref_hz:d.rf_hz;
   drawSpec(cr,el.querySelector(".dspec"),{off:rf-d.nominal_hz,yr:[-1.5,1.5],xr:[0,120],label:"WW0WWV, Hz from nominal "+num(d.nominal_hz,3)});}catch(e){}
@@ -1131,7 +1224,7 @@ async function pick(s,tr){document.querySelectorAll("tr.on").forEach(r=>{if(!$("
 // ---- views, dates ----
 function showView(v,want){view=v;$("compareView").hidden=v!=="compare";$("spotsView").hidden=v!=="spots";
  $("vCompare").setAttribute("aria-pressed",v==="compare");$("vSpots").setAttribute("aria-pressed",v==="spots");
- $("rxwrap").hidden=v!=="compare"||!cmp||cmp.receivers.length<2;$("unitwrap").hidden=v!=="compare";$("status").textContent="";
+ $("rxwrap").hidden=v!=="compare"||!cmp||cmp.receivers.length<2;$("unitwrap").hidden=v!=="compare";$("scalewrap").hidden=v!=="compare";$("status").textContent="";
  if(v==="compare"){setHash({date:$("date").value});loadCompare();}else{setHash({view:"spots",date:$("date").value,hhmm:want});loadCycles(want).catch(e=>{$("count").textContent=String(e);});}}
 function onDate(){showView(view);}
 async function init(){const p=hashParams();let d=[];try{d=await j("/api/dates");}catch(e){$("status").textContent=String(e);}
@@ -1140,6 +1233,9 @@ async function init(){const p=hashParams();let d=[];try{d=await j("/api/dates");
  showView(p.get("view")==="spots"?"spots":"compare",p.get("hhmm"));}
 function setUnit(u){unit=u;$("uPpb").setAttribute("aria-pressed",u==="ppb");$("uHz").setAttribute("aria-pressed",u==="hz");try{localStorage.setItem("cbUnit",u);}catch(e){}drawCompare();}
 try{const u=localStorage.getItem("cbUnit");if(u==="hz"||u==="ppb"){unit=u;$("uPpb").setAttribute("aria-pressed",u==="ppb");$("uHz").setAttribute("aria-pressed",u==="hz");}}catch(e){}
+function setScale(v){scale=v;$("sFixed").setAttribute("aria-pressed",v==="fixed");$("sAuto").setAttribute("aria-pressed",v==="auto");try{localStorage.setItem("cbScale",v);}catch(e){}drawCompare();}
+try{const v=localStorage.getItem("cbScale");if(v==="fixed"||v==="auto"){scale=v;$("sFixed").setAttribute("aria-pressed",v==="fixed");$("sAuto").setAttribute("aria-pressed",v==="auto");}}catch(e){}
+$("sFixed").onclick=()=>setScale("fixed");$("sAuto").onclick=()=>setScale("auto");
 $("uPpb").onclick=()=>setUnit("ppb");$("uHz").onclick=()=>setUnit("hz");
 $("vCompare").onclick=()=>showView("compare");$("vSpots").onclick=()=>showView("spots");
 $("date").onchange=onDate;$("crx").onchange=drawCompare;

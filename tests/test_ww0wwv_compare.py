@@ -302,3 +302,38 @@ def test_unit_takes_bind_from_env():
     assert "Environment=TIMESTD_DB=/var/lib/timestd/phase2/timestd.db" in unit
     assert "Environment=CARRIER_BROWSER_ALLOWED_HOSTS=" in unit
     assert "IPAddressDeny=any" in unit
+
+
+def test_compare_is_gzipped_when_asked_and_cached(archive):
+    """The day (1.7 MB of JSON on KPH1) goes gzipped through the RAC relay,
+    and a second request inside COMPARE_FRESH_S is the same built day."""
+    import gzip as _gz
+    srv = _serve(archive)
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        conn.request("GET", "/api/compare?date=20261115", headers={"Accept-Encoding": "gzip"})
+        r = conn.getresponse()
+        body = r.read()
+        conn.close()
+        assert r.status == 200 and r.getheader("Content-Encoding") == "gzip"
+        assert "Accept-Encoding" in (r.getheader("Vary") or "")
+        zipped = json.loads(_gz.decompress(body))
+        plain = _json(srv, "/api/compare?date=20261115")      # no Accept-Encoding: plain
+        assert zipped == plain and plain["bands"]
+        calls = []
+        srv.days.get("20261115", lambda d: calls.append(d) or {})
+        assert calls == []                                    # still fresh: not rebuilt
+    finally:
+        srv.shutdown(); srv.server_close()
+
+
+def test_day_cache_rebuilds_when_stale_and_keeps_few_days():
+    c = cb.DayCache(fresh_s=0.0, keep=2)
+    n = []
+    build = lambda d: n.append(d) or {"date": d}              # noqa: E731
+    raw, gz = c.get("20261101", build)
+    assert json.loads(raw) == {"date": "20261101"}
+    c.get("20261101", build)
+    assert n == ["20261101", "20261101"]                      # fresh_s 0: always rebuilt
+    c.get("20261102", build); c.get("20261103", build)
+    assert list(c._d) == ["20261102", "20261103"]

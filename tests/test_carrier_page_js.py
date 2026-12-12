@@ -71,3 +71,23 @@ def test_init_runs(tmp_path, compare):
     r = run(tmp_path, {"/api/compare": compare, "/api/dates": ["20261115"],
                        "/api/cycles": [], "__date": "20261115"}, "init")
     assert r["errors"] == []
+
+
+@needs_node
+def test_fixed_scales(tmp_path):
+    """Fixed scale: Doppler +/-1 Hz (ppb: 1 Hz at the band's nominal), dB over
+    100 dB with a line every 10 dB; auto still fits the data."""
+    expr = ("(()=>{const o={};unit='hz';o.hz=dopScale([0.01,-0.02],7040100,0.05);"
+            "unit='ppb';o.ppb=dopScale([3],10000000,5);"
+            "o.db=dbScale([-123.4,-87.2,null]);o.dbwide=dbScale([-150,-10]);"
+            "scale='auto';o.auto=dbScale([-20,-10]);"
+            "$('status').textContent=JSON.stringify(o);})")
+    r = run(tmp_path, {"/api/dates": ["20261115"]}, expr)
+    assert r["errors"] == []
+    o = json.loads(r["status"])
+    assert o["hz"]["yr"] == [-1, 1] and len(o["hz"]["yt"]) == 11
+    assert o["ppb"]["yr"] == [-100, 100]
+    assert o["db"]["yr"] == [-180, -80] and o["db"]["yt"][1] - o["db"]["yt"][0] == 10
+    assert len(o["db"]["yt"]) == 11
+    assert o["dbwide"]["yr"] == [-160, 0]
+    assert o["auto"]["yr"][0] < -20 and o["auto"]["yr"][1] > -10
