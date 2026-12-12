@@ -78,15 +78,21 @@ def test_fixed_scales(tmp_path):
     """Fixed scale: Doppler +/-1 Hz (ppb: 1 Hz at the band's nominal), dB over
     100 dB with a line every 10 dB; auto still fits the data."""
     expr = ("(()=>{const o={};unit='hz';o.hz=dopScale([0.01,-0.02],7040100,0.05);"
-            "unit='ppb';o.ppb=dopScale([3],10000000,5);"
+            "o.hz2=dopScale([1.3,-0.2],7040100,0.05);o.hz4=dopScale([0.1,-3.5],7040100,0.05);"
+            "o.hz1=dopScale([0.1].concat(Array(200).fill(0.2),[5]),7040100,0.05);"
+            "unit='ppb';o.ppb=dopScale([3],10000000,5);o.ppb2=dopScale([150],10000000,5);"
             "o.db=dbScale([-123.4,-87.2,null]);o.dbwide=dbScale([-150,-10]);"
             "scale='auto';o.auto=dbScale([-20,-10]);"
             "$('status').textContent=JSON.stringify(o);})")
     r = run(tmp_path, {"/api/dates": ["20261115"]}, expr)
     assert r["errors"] == []
     o = json.loads(r["status"])
-    assert o["hz"]["yr"] == [-1, 1] and len(o["hz"]["yt"]) == 11
-    assert o["ppb"]["yr"] == [-100, 100]
+    assert o["hz"]["yr"] == [-1, 1] and o["hz"]["yt"][1] - o["hz"]["yt"][0] == 0.25
+    assert o["hz2"]["yr"] == [-2, 2] and o["hz2"]["yt"][1] - o["hz2"]["yt"][0] == 0.5
+    assert o["hz4"]["yr"] == [-4, 4] and o["hz4"]["yt"][1] - o["hz4"]["yt"][0] == 1
+    assert o["hz1"]["yr"] == [-1, 1]          # one stray point stays at the edge
+    assert o["ppb"]["yr"] == [-100, 100] and o["ppb2"]["yr"] == [-200, 200]
+    assert all(float(v).is_integer() for v in o["ppb2"]["yt"])
     assert o["db"]["yr"] == [-180, -80] and o["db"]["yt"][1] - o["db"]["yt"][0] == 10
     assert len(o["db"]["yt"]) == 11
     assert o["dbwide"]["yr"] == [-160, 0]

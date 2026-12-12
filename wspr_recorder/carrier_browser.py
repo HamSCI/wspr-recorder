@@ -997,7 +997,7 @@ canvas{width:100%;display:block;margin-top:8px}canvas.click{cursor:crosshair}.le
 <span><label for="date">Date (UTC)</label><button id="dprev" title="Day before">&#9664;</button> <select id="date"></select> <button id="dnext" title="Day after">&#9654;</button></span>
 <span id="rxwrap"><label for="crx">Receiver</label><select id="crx"></select></span>
 <span id="unitwrap"><label>Doppler in</label><span class="views" role="group" aria-label="Doppler unit"><button id="uPpb" aria-pressed="true" title="parts per billion of each nominal: the comparison">ppb</button><button id="uHz" aria-pressed="false" title="each signal's offset in Hz from its own nominal">Hz</button></span></span>
-<span id="scalewrap"><label>Scale</label><span class="views" role="group" aria-label="Chart scale"><button id="sFixed" aria-pressed="true" title="Doppler &plusmn;1 Hz; levels 100 dB in 10 dB steps">fixed</button><button id="sAuto" aria-pressed="false" title="fit each chart to its data">auto</button></span></span>
+<span id="scalewrap"><label>Scale</label><span class="views" role="group" aria-label="Chart scale"><button id="sFixed" aria-pressed="true" title="Doppler &plusmn;1, 2, 4 or 8 Hz; levels 100 dB in 10 dB steps">fixed</button><button id="sAuto" aria-pressed="false" title="fit each chart to its data">auto</button></span></span>
 <button id="zreset" hidden title="Back to the whole day (also: double-click a chart, or Esc)">Full day</button>
 <span id="status" class="muted"></span>
 </header>
@@ -1014,7 +1014,7 @@ Where WWVH's tone is too weak to count, any WWVH left in the carrier within the 
 SNR is the carrier over the noise density, dB-Hz (C/N0): WW0WWV's is wsprd's SNR + 34 dB (wsprd measures against the noise in 2500 Hz); WWV's is its carrier's peak 1/60 Hz bin over the median bin, &minus;17.6 dB for that bin's noise bandwidth.
 Signal levels are dBm at the antenna feed: SNR plus the station's calibrated noise floor (wspr-recorder's noise rows, the same calibration as its wsprdaemon noise graphs). The noise floor is plotted as a density, dBm/Hz; the signal is WW0WWV's carrier power, dBm. Signal dBm minus noise dBm/Hz is the SNR chart's dB-Hz.
 Drag across any chart to zoom every band to that time; <b>Full day</b>, a double-click or Esc goes back.
-<b>fixed</b> scale: Doppler &plusmn;1 Hz (in ppb: &plusmn;1 Hz at the WW0WWV band), SNR and dBm over 100 dB with a line every 10 dB; points beyond the scale sit on its edge. <b>auto</b> fits each chart to its data.
+<b>fixed</b> scale: Doppler &plusmn;1 Hz, widening to &plusmn;2, 4 or 8 Hz when more than 1% of the points in view fall outside (in ppb: the same number of Hz at the WW0WWV band), SNR and dBm over 100 dB with a line every 10 dB; points beyond the scale sit on its edge. <b>auto</b> fits each chart to its data.
 WWV's carrier is searched within &plusmn;1.5 Hz of nominal (dashed lines); a hollow square marks a cycle where WWV may be aliased (WW0WWV outside that window, or WWV near its edge), and no difference is given for it.</p>
 <div id="pairs"></div>
 </section>
@@ -1093,9 +1093,14 @@ function trend(pts,half,minN){pts=pts.filter(p=>p[1]!=null&&isFinite(p[1])).sort
 const TREND_S=300;   // half-width: an 11-minute running median
 function niceStep(span,n){const r=span/n,p=Math.pow(10,Math.floor(Math.log10(r))),m=r/p;return (m<=1?1:m<=2?2:m<=2.5?2.5:m<=5?5:10)*p;}
 function ticks(yr,step){const t=[];for(let k=Math.ceil(yr[0]/step-1e-9);k*step<=yr[1]+1e-9;k++)t.push(+(k*step).toFixed(9));return t;}
-// Doppler: fixed +/-1 Hz (in ppb, 1 Hz at nominal_hz), else fitted
+// Doppler: fixed +/-1/2/4/8 Hz (in ppb, that many Hz at nominal_hz), else fitted
 function dopScale(vals,nominal,pad){if(scale==="auto"){const yr=yrange(vals,pad,true);return {yr,yt:ticks(yr,niceStep(yr[1]-yr[0],5))};}
- if(unit==="hz")return {yr:[-1,1],yt:ticks([-1,1],0.2)};const p=1e9/nominal;return {yr:[-p,p],yt:ticks([-p,p],niceStep(2*p,10))};}
+ // fixed: +-1, 2, 4 or 8 Hz, the smallest that holds 99% of the points in view
+ // (the rest are drawn at the edge); ppb views use the same whole-Hz range
+ const p=1e9/nominal,hz=vals.filter(v=>v!=null&&isFinite(v)).map(v=>Math.abs(unit==="hz"?v:v/p)).sort((a,b)=>a-b);
+ const q=hz.length?hz[Math.min(hz.length-1,Math.floor(hz.length*0.99))]:0,H=[1,2,4,8].find(h=>q<=h*0.98)||8;
+ const step={1:0.25,2:0.5,4:1,8:2}[H];
+ if(unit==="hz")return {hz:H,yr:[-H,H],yt:ticks([-H,H],step)};return {hz:H,yr:[-H*p,H*p],yt:ticks([-H*p,H*p],niceStep(2*H*p,8))};}
 // dB: fixed 100 dB, a line every 10 dB, top at the 10 dB above the highest point (wider only if the data are); else fitted
 function dbScale(vals){vals=vals.filter(v=>v!=null&&isFinite(v));if(scale==="auto"){const yr=yrange(vals,3,false);return {yr,yt:ticks(yr,niceStep(yr[1]-yr[0],5))};}
  if(!vals.length)return {yr:[-100,0],yt:ticks([-100,0],10)};const top=Math.ceil((Math.max(...vals)+1)/10)*10,bot=Math.min(top-100,Math.floor((Math.min(...vals)-1)/10)*10);return {yr:[bot,top],yt:ticks([bot,top],10)};}
@@ -1153,8 +1158,8 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
   card._redraw=()=>{
   const wh=wv.points.filter(p=>p[K+"h"]!=null).map(p=>[p.t+30,p[K+"h"]]),ch=css("--hh");
   const wp=wv.points.filter(p=>p.ok!==false).map(p=>[p.t+30,p[K]]),wbad=wv.points.filter(p=>p.ok===false).map(p=>[p.t+30,p[K]]),w2=wv.points.filter(p=>p.two&&p.ok!==false).map(p=>[p.t+30,p[K+"2"]]),sp=cyc.filter(c=>!c.wwv_alias).map(c=>[c.epoch+60,c[K]]),ap=cyc.filter(c=>c.wwv_alias).map(c=>[c.epoch+60,c[K]]);
-  let S=dopScale(vis(wp).concat(vis(sp),vis(ap)),b.nominal_hz,unit==="hz"?0.05:5);
-  let A=frame(dop,xr,S.yr,xt,uLabel()+(scale==="fixed"?(unit==="hz"?", \u00b11 Hz":", \u00b11 Hz at "+b.band+" m"):"")+" (dashed: WWV's alias limit)",{two:true,yt:S.yt});
+  let S=dopScale(vis(wp).concat(vis(sp),vis(ap),vis(wh)),b.nominal_hz,unit==="hz"?0.05:5);
+  let A=frame(dop,xr,S.yr,xt,uLabel()+(scale==="fixed"?(unit==="hz"?", \u00b1"+S.hz+" Hz":", \u00b1"+S.hz+" Hz at "+b.band+" m"):"")+" (dashed: WWV's alias limit)",{two:true,yt:S.yt});
   clip(A);if(lim){series(A,{kind:"hline",y:lim,color:css("--muted"),lw:1});series(A,{kind:"hline",y:-lim,color:css("--muted"),lw:1});}
   series(A,{kind:"dot",pts:wbad,color:css("--zero"),r:1});
   A.g.globalAlpha=0.45;series(A,{kind:"line",pts:wp,color:cv,gap:180,lw:1});series(A,{kind:"dot",pts:wp,color:cv,r:1.2});series(A,{kind:"ring",pts:w2,color:cv,r:2.5});A.g.globalAlpha=1;
