@@ -109,3 +109,13 @@ def test_trend_is_a_running_median(tmp_path):
     t = json.loads(r["status"])
     assert all(v in (0, 1, 0.5) for _, v in t)          # the outlier at 1800 s is ignored
     assert t[-1][0] == 1800 and 99999 not in [x for x, _ in t]
+
+
+@needs_node
+def test_weak_wwv_minutes_are_hidden(tmp_path):
+    expr = ("(()=>{const wv={reliable:true};"
+            "$('status').textContent=JSON.stringify([wwvWeak(wv,{snr:20}),wwvWeak(wv,{snr:40}),"
+            "wwvWeak(wv,{}),wwvWeak({reliable:false},{snr:5})]);})")
+    r = run(tmp_path, {"/api/dates": ["20261115"]}, expr)
+    assert r["errors"] == []
+    assert json.loads(r["status"]) == [True, False, False, False]

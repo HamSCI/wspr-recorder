@@ -1050,6 +1050,11 @@ function uKey(){return unit==="hz"?"hz":"ppb";}
 const DB_2500=10*Math.log10(2500),DB_WWV_BIN=10*Math.log10(60/1.5)+10*Math.log10(1/Math.LN2);
 function dbhz2500(v){return v==null||!isFinite(v)?null:Number(v)+DB_2500;}
 function dbhzWwv(v){return v==null||!isFinite(v)?null:Number(v)-DB_WWV_BIN;}
+// below this the WWV peak is noise: with the band closed it sits near -7
+// dB-Hz (the top of ~2000 noise bins in the search window) and its minutes
+// scatter ~10 ppb; from 20 dB-Hz up they scatter 1-5 ppb (KPH1 2026-12-12)
+const WWV_MIN_DBHZ=20;
+function wwvWeak(wv,p){return wv.reliable!==false&&p.snr!=null&&dbhzWwv(p.snr)<WWV_MIN_DBHZ;}
 function uLabel(){return unit==="hz"?"Offset, Hz from nominal (each signal its own)":"Doppler, ppb from nominal";}
 async function j(url){const r=await fetch(url);if(!r.ok)throw new Error(url+": "+r.status);return r.json();}
 function opt(sel,v,t){const o=document.createElement("option");o.value=v;o.textContent=t??v;sel.appendChild(o);}
@@ -1141,8 +1146,9 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
  const cw=css("--a2"),cv=css("--acc");
  for(const b of cmp.bands){const cyc=bandCycles(b),wv=b.wwv||{points:[]};const card=document.createElement("div");card.className="card";card.id="pair"+b.band;
   const diffs=cyc.filter(c=>c.diff_ppb!=null).map(c=>c.diff_ppb),nal=cyc.filter(c=>c.wwv_alias).length,lim=unit==="hz"?b.wwv_limit_hz:b.wwv_limit_ppb,K=uKey(),lv=cmp.levels||{};
-  const nok=wv.points.filter(p=>p.ok!==false).length,blend=b.wwv_blend||"WWV";
+  const nok=wv.points.filter(p=>p.ok!==false&&!wwvWeak(wv,p)).length,nweak=wv.points.filter(p=>wwvWeak(wv,p)).length,blend=b.wwv_blend||"WWV";
   const wtxt=(wv.available?esc(blend)+" "+esc(b.wwv_mhz)+" MHz: "+esc(nok)+" minutes from "+esc(wv.source)+" ("+esc(wv.channel)+")":'<span class="warn">no WWV data</span>: '+esc(wv.reason))
+   +(nweak?' &middot; '+esc(nweak)+" weak minute"+(nweak===1?"":"s")+" (under "+WWV_MIN_DBHZ+" dB-Hz) left off the Doppler chart":"")
    +(wv.available&&wv.pending?' &middot; <span class="warn">'+esc(wv.pending)+" files still being measured</span>":"")
    +(wv.reliable===false?' &middot; <b class="warn">unreliable: hf-timestd\'s L2 doppler_hz is noise; no difference given</b>':"")
    +(b.wwv_two_minutes?' &middot; <span class="warn">two carriers in '+esc(b.wwv_two_minutes)+" minute"+(b.wwv_two_minutes===1?"":"s")+(blend==="WWV+WWVH"?" (WWV and WWVH?)":" (multipath?)")+"</span>":"");
@@ -1157,7 +1163,7 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
   const dop=card.querySelector(".dopc"),sn=card.querySelector(".snrc");
   card._redraw=()=>{
   const wh=wv.points.filter(p=>p[K+"h"]!=null).map(p=>[p.t+30,p[K+"h"]]),ch=css("--hh");
-  const wp=wv.points.filter(p=>p.ok!==false).map(p=>[p.t+30,p[K]]),wbad=wv.points.filter(p=>p.ok===false).map(p=>[p.t+30,p[K]]),w2=wv.points.filter(p=>p.two&&p.ok!==false).map(p=>[p.t+30,p[K+"2"]]),sp=cyc.filter(c=>!c.wwv_alias).map(c=>[c.epoch+60,c[K]]),ap=cyc.filter(c=>c.wwv_alias).map(c=>[c.epoch+60,c[K]]);
+  const wpts=wv.points.filter(p=>!wwvWeak(wv,p));const wp=wpts.filter(p=>p.ok!==false).map(p=>[p.t+30,p[K]]),wbad=wpts.filter(p=>p.ok===false).map(p=>[p.t+30,p[K]]),w2=wpts.filter(p=>p.two&&p.ok!==false).map(p=>[p.t+30,p[K+"2"]]),sp=cyc.filter(c=>!c.wwv_alias).map(c=>[c.epoch+60,c[K]]),ap=cyc.filter(c=>c.wwv_alias).map(c=>[c.epoch+60,c[K]]);
   let S=dopScale(vis(wp).concat(vis(sp),vis(ap),vis(wh)),b.nominal_hz,unit==="hz"?0.05:5);
   let A=frame(dop,xr,S.yr,xt,uLabel()+(scale==="fixed"?(unit==="hz"?", \u00b1"+S.hz+" Hz":", \u00b1"+S.hz+" Hz at "+b.band+" m"):"")+" (dashed: WWV's alias limit)",{two:true,yt:S.yt});
   clip(A);if(lim){series(A,{kind:"hline",y:lim,color:css("--muted"),lw:1});series(A,{kind:"hline",y:-lim,color:css("--muted"),lw:1});}
