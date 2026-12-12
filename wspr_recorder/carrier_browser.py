@@ -966,8 +966,8 @@ PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WW0WWV vs WWV</title>
 <style>
-:root{--bg:#fbfbfa;--fg:#1d1f21;--muted:#6b6f75;--line:#dcdfe3;--card:#fff;--acc:#1f6fb5;--a2:#d9730d;--hh:#8e44ad;--sel:#e8f1fa;--zero:#9aa0a6}
-@media (prefers-color-scheme: dark){:root{--bg:#16181b;--fg:#e6e6e6;--muted:#9aa0a6;--line:#2c3036;--card:#1e2125;--acc:#6fb3f2;--a2:#f2a35e;--hh:#c58af9;--sel:#203040;--zero:#5b6067}}
+:root{--bg:#fbfbfa;--fg:#1d1f21;--muted:#6b6f75;--line:#dcdfe3;--card:#fff;--acc:#1f6fb5;--a2:#d9730d;--hh:#d6006e;--sel:#e8f1fa;--zero:#9aa0a6}
+@media (prefers-color-scheme: dark){:root{--bg:#16181b;--fg:#e6e6e6;--muted:#9aa0a6;--line:#2c3036;--card:#1e2125;--acc:#6fb3f2;--a2:#f2a35e;--hh:#ff4fa3;--sel:#203040;--zero:#5b6067}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,-apple-system,Segoe UI,sans-serif}
 header{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}
 h1{font-size:16px;margin:0 8px 0 0}h2{font-size:15px;margin:0}label{color:var(--muted);font-size:12px;margin-right:4px}
@@ -1004,7 +1004,7 @@ Doppler is in parts per billion of each nominal frequency, so the two compare di
 <span style="color:var(--a2)">&#9632;</span> WW0WWV, one point per WSPR cycle (its whole transmission);
 <span style="color:var(--acc)">&#9473;</span> WWV, one value per minute: the centre of its carrier's hump in that minute's spectrum (power-weighted, within 0.05 Hz per MHz of the peak), measured on hf-timestd's raw IQ (faint dots: too weak or at the edge, not used; small rings: a second carrier). Click a WW0WWV point for that cycle.
 On 2.5, 5, 10 and 15 MHz WWVH (Kauai) shares the frequency (<b>WWV+WWVH</b>). There the two stations are told apart by their audio tones: in most minutes one sends 500 Hz and the other 600 Hz (or 440 Hz), and each tone's sidebands carry its own station's Doppler.
-<span style="color:var(--hh)">&#9679;</span> WWVH, from its tone, wherever it is heard (its tone within 15 dB of WWV's; weaker is WWV's own leak). In those minutes WWV's value comes from WWV's tone, not the carrier; a minute with WWVH heard and no WWV tone is the two blended and shows faint, unused. Where WWVH is not heard, WWV is the carrier as before.
+<span style="color:var(--hh)">&#9679;</span> <b style="color:var(--hh)">WWVH</b> (magenta, drawn on top), from its tone, wherever it is heard (its tone within 15 dB of WWV's; weaker is WWV's own leak). In those minutes WWV's value comes from WWV's tone, not the carrier; a minute with WWVH heard and no WWV tone is the two blended and shows faint, unused. Where WWVH is not heard, WWV is the carrier as before.
 Where WWVH's tone is too weak to count, any WWVH left in the carrier within the hump's width is averaged in by power (a ring marks a second resolved peak).
 <b>ppb</b> is the comparison; <b>Hz</b> shows each signal's own offset from its nominal, as other charts do, but Hz at different carrier frequencies do not compare directly.
 SNR is the carrier over the noise density, dB-Hz (C/N0): WW0WWV's is wsprd's SNR + 34 dB (wsprd measures against the noise in 2500 Hz); WWV's is its carrier's peak 1/60 Hz bin over the median bin, &minus;17.6 dB for that bin's noise bandwidth.
@@ -1123,7 +1123,7 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
   let S=dopScale(wp.map(p=>p[1]).concat(sp.map(p=>p[1]),ap.map(p=>p[1])),b.nominal_hz,unit==="hz"?0.05:5);
   let A=frame(dop,xr,S.yr,xt,uLabel()+(scale==="fixed"?(unit==="hz"?", \u00b11 Hz":", \u00b11 Hz at "+b.band+" m"):"")+" (dashed: WWV's alias limit)",{two:true,yt:S.yt});
   clip(A);if(lim){series(A,{kind:"hline",y:lim,color:css("--muted"),lw:1});series(A,{kind:"hline",y:-lim,color:css("--muted"),lw:1});}
-  series(A,{kind:"dot",pts:wbad,color:css("--zero"),r:1});series(A,{kind:"line",pts:wp,color:cv,gap:180,lw:1.2});series(A,{kind:"dot",pts:wp,color:cv,r:1.2});series(A,{kind:"ring",pts:w2,color:cv,r:2.5});series(A,{kind:"line",pts:wh,color:ch,gap:180,lw:1});series(A,{kind:"dot",pts:wh,color:ch,r:1.6});series(A,{kind:"sq",pts:sp,color:cw,r:3});series(A,{kind:"hollow",pts:ap,color:cw,r:3});
+  series(A,{kind:"dot",pts:wbad,color:css("--zero"),r:1});series(A,{kind:"line",pts:wp,color:cv,gap:180,lw:1.2});series(A,{kind:"dot",pts:wp,color:cv,r:1.2});series(A,{kind:"ring",pts:w2,color:cv,r:2.5});series(A,{kind:"sq",pts:sp,color:cw,r:3});series(A,{kind:"line",pts:wh,color:ch,gap:180,lw:2});series(A,{kind:"dot",pts:wh,color:ch,r:3});series(A,{kind:"hollow",pts:ap,color:cw,r:3});
   if(sel[b.band])series(A,{kind:"line",pts:[[sel[b.band],-1e9],[sel[b.band],1e9]],color:css("--muted"),lw:1});A.g.restore();
   const tick=wv.reliable===false,ws=wv.points.filter(p=>p.snr!=null).map(p=>[p.t+30,tick?p.snr:dbhzWwv(p.snr)]),ss=cyc.filter(c=>c.snr_wsprd!=null).map(c=>[c.epoch+60,dbhz2500(c.snr_wsprd)]);
   S=dbScale(ws.map(p=>p[1]).concat(ss.map(p=>p[1])));
