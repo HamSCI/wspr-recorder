@@ -1118,7 +1118,8 @@ async function loadCompare(){const date=$("date").value;$("status").textContent=
  $("rxwrap").hidden=view!=="compare"||cmp.receivers.length<2;
  const n=cmp.bands.reduce((a,b)=>a+b.cycles.length,0),pc={};cmp.bands.forEach(b=>{const w=b.wwv||{};if(w.pending)pc[w.channel]=w.pending;});const pend=Object.values(pc).reduce((a,x)=>a+x,0);
  $("status").textContent=(n?"":"No "+cmp.call+" carriers on "+dayLabel(date)+". ")+(pend?"Measuring WWV: "+pend+" ten-minute files queued; this page reloads itself.":"");
- drawCompare();clearTimeout(window._reload);if(pend)window._reload=setTimeout(()=>{if(view==="compare"&&$("date").value===date)loadCompare();},30000);}
+ drawCompare();clearTimeout(window._reload);if(pend)window._reload=setTimeout(function again(){if(view!=="compare"||$("date").value!==date)return;
+   if(document.querySelector(".zsel")){window._reload=setTimeout(again,5000);return;}loadCompare();},30000);}
 function bandCycles(b){const rx=rxSel();return b.cycles.filter(c=>!rx||c.receiver===rx);}
 // time-axis ticks for [t0, t1]: UTC on top, PST below, about 6-9 of them
 function timeTicks(xr){const span=xr[1]-xr[0],st=[60,120,300,600,900,1800,3600,7200,10800].find(s=>span/s<=9)||10800,out=[];
@@ -1139,7 +1140,16 @@ function zoomable(cv,card,onClick){cv.classList.add("zoomable");let x0=null,box=
   if(dragged){const t0=tAt(Math.min(a,x)),t1=tAt(Math.max(a,x));setZoom([t0,t1]);}else if(onClick)onClick(e);};
  cv.onpointerup=end;cv.onpointercancel=()=>{x0=null;if(box){box.remove();box=null;}};
  cv.ondblclick=()=>setZoom(null);}
-function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";const day0=Date.UTC(+cmp.date.slice(0,4),+cmp.date.slice(4,6)-1,+cmp.date.slice(6))/1000;
+// redraws rebuild every card; keep the card at the top of the window (and
+// the page height) where it was, so a refresh never moves what you look at
+function keepScroll(box,fn){const cards=[...box.querySelectorAll(".card")];let anchor=null,off=0;
+ for(const c of cards){const r=c.getBoundingClientRect();if(r.bottom>0){anchor=c.id;off=r.top;break;}}
+ const y=scrollY;box.style.minHeight=box.offsetHeight+"px";fn();box.style.minHeight="";
+ const a=anchor&&document.getElementById(anchor);if(a)scrollTo(0,scrollY+a.getBoundingClientRect().top-off);else scrollTo(0,y);}
+function drawCompare(){if(!cmp)return;keepScroll($("pairs"),drawCompare_);}
+function drawCompare_(){const box=$("pairs");
+ // an open cycle drill-down survives the redraw as it is (no refetch, no jump)
+ const keep={};box.querySelectorAll(".drill").forEach(d=>{if(!d.hidden&&d.dataset.key)keep[d.dataset.key]=d;});box.innerHTML="";const day0=Date.UTC(+cmp.date.slice(0,4),+cmp.date.slice(4,6)-1,+cmp.date.slice(6))/1000;
  if(zoom&&(zoom[1]<=day0||zoom[0]>=day0+86400))zoom=null;$("zreset").hidden=!zoom;
  const xr=zoom?[Math.max(day0,zoom[0]),Math.min(day0+86400,zoom[1])]:[day0,day0+86400],xt=timeTicks(xr);
  const vis=a=>a.filter(p=>p[0]>=xr[0]&&p[0]<=xr[1]).map(p=>p[1]);
@@ -1186,8 +1196,9 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
    for(const c of cyc){const x=m.L+(c.epoch+60-m.xr[0])/(m.xr[1]-m.xr[0])*m.w,d=Math.abs(x-px);if(d<bd){bd=d;best=c;}}
    if(best)drill(b,best,card);});
   zoomable(sn,card,null);zoomable(card.querySelector(".lvlc"),card,null);}
- const p=hashParams();if(p.get("band")&&p.get("hhmm")){const b=cmp.bands.find(x=>x.band===p.get("band"));const c=b&&bandCycles(b).find(x=>x.hhmm===p.get("hhmm"));if(c)drill(b,c,$("pair"+b.band));}}
-async function drill(b,c,card){const el=card.querySelector(".drill");el.hidden=false;el.innerHTML='<div class="dinfo muted">Loading '+esc(hhmm(c.hhmm))+" ...</div>";
+ const p=hashParams();if(p.get("band")&&p.get("hhmm")){const b=cmp.bands.find(x=>x.band===p.get("band"));const c=b&&bandCycles(b).find(x=>x.hhmm===p.get("hhmm"));if(c){const card=$("pair"+b.band),old=keep[b.band+"/"+c.hhmm];
+   if(old){card.querySelector(".drill").replaceWith(old);sel[b.band]=c.epoch+60;card._redraw&&card._redraw();}else drill(b,c,card);}}}
+async function drill(b,c,card){const el=card.querySelector(".drill");el.hidden=false;el.dataset.key=b.band+"/"+c.hhmm;el.innerHTML='<div class="dinfo muted">Loading '+esc(hhmm(c.hhmm))+" ...</div>";
  setHash({date:cmp.date,band:b.band,hhmm:c.hhmm});
  let d;try{d=await j("/api/cycle?date="+cmp.date+"&hhmm="+c.hhmm+"&band="+encodeURIComponent(b.band)+"&rx="+encodeURIComponent(c.receiver));}catch(e){el.innerHTML='<div class="dinfo">'+esc(e)+"</div>";return;}
  const s=d.summary||{},m=d.meta||{},wv=d.wwv||{points:[]},cw=css("--a2"),cv=css("--acc"),list=bandCycles(b),i=list.indexOf(c);

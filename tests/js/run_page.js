@@ -49,7 +49,7 @@ const ctx = {
   getComputedStyle: () => ({getPropertyValue: () => "#888"}),
   location: {hash: "", search: "", pathname: "/"}, history: {replaceState() {}},
   addEventListener() {}, matchMedia: () => ({matches: false, addEventListener() {}}),
-  devicePixelRatio: 1, innerWidth: 1200,
+  devicePixelRatio: 1, innerWidth: 1200, scrollY: 0, scrollTo: () => {},
   fetch: async url => {
     const path = String(url).split("?")[0];
     if (!(path in api)) return {ok: false, status: 404, json: async () => ({})};
