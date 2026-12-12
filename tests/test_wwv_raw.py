@@ -34,7 +34,7 @@ needs_zstd = pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd CLI n
 
 
 def make_raw(root: Path, channel: str, epoch: int, seconds: int, carriers, noise=0.3,
-             freq_hz=None, completeness=100.0, dtype="complex64") -> Path:
+             freq_hz=None, completeness=100.0, dtype="complex64", extra=None) -> Path:
     """One raw-buffer file: <root>/<channel>/<yyyymmdd>/<epoch>.bin.zst + .json."""
     d = root / channel / time.strftime("%Y%m%d", time.gmtime(epoch))
     d.mkdir(parents=True, exist_ok=True)
@@ -47,6 +47,8 @@ def make_raw(root: Path, channel: str, epoch: int, seconds: int, carriers, noise
             x = noise * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
             for hz, amp in carriers:
                 x = x + amp * np.exp(2j * np.pi * hz * t)
+            if extra is not None:                  # anything else, of absolute time
+                x = x + extra(epoch + t)
             x = np.round(x * 8) / 8
             if dtype == "complex-f16":   # hf-timestd's default: interleaved binary16 x 4096
                 f.write((x.astype("<c8").view("<f4") * 4096.0).astype("<f2").tobytes())
@@ -166,7 +168,7 @@ def test_decimate_stream_reads_bounded_chunks():
 def test_measure_file_streams_through_zstd_not_a_whole_read():
     import inspect
     code = inspect.getsource(R.measure_file)
-    assert "decimate_stream(proc.stdout" in code and "zstd" in code
+    assert "decimate_stream_mixed(proc.stdout" in code and "zstd" in code
     assert ".read()" not in code and "capture_output" not in code
 
 
@@ -359,7 +361,7 @@ def test_at_most_two_measurements_at_once(tmp_path, monkeypatch):
     f = make_raw(tmp_path / "raw", "WWV_20000", T0, 60, [(0.05, 1.0)])
     meta = json.loads((f.parent / f"{T0}.json").read_text())
     lock, now, peak = threading.Lock(), [0], [0]
-    real = R.decimate_stream
+    real = R.decimate_stream_mixed
 
     def slow(*a, **k):
         with lock:
@@ -371,7 +373,7 @@ def test_at_most_two_measurements_at_once(tmp_path, monkeypatch):
         finally:
             with lock:
                 now[0] -= 1
-    monkeypatch.setattr(R, "decimate_stream", slow)
+    monkeypatch.setattr(R, "decimate_stream_mixed", slow)
     th = [threading.Thread(target=R.measure_file, args=(str(f), meta, 20.0)) for _ in range(5)]
     for t in th:
         t.start()
@@ -666,3 +668,118 @@ CREATE TABLE minutes (channel TEXT NOT NULL, t INTEGER NOT NULL, hz REAL NOT NUL
     assert len(st.minutes("WWV_20000", T0, T0 + 60)) == 1
     st.put("WWV_20000", T0, 1, 2, 100, [], None, 0.0)
     assert st.known("WWV_20000", [T0]) == {T0: (1, 2)}
+
+
+
+# ---- WWV and WWVH apart by their tones ----------------------------------------------------
+
+def test_mixer_across_chunks_matches_a_direct_mix():
+    rng = np.random.default_rng(5)
+    fs, n = 24000.0, 240 * 900
+    t = np.arange(n) / fs
+    x = (np.exp(2j * np.pi * 500.1 * t) + 0.1 * (rng.standard_normal(n)
+                                               + 1j * rng.standard_normal(n))).astype("<c8")
+    # 7 blocks a chunk: not a whole number of 500 or 440 Hz periods
+    y, mixed = R.decimate_stream_mixed(_Reader(x.tobytes()), 240, 10 ** 9,
+                                       chunk_samples=240 * 7, shifts=(500.0, -440.0), fs=fs)
+    want = (x * np.exp(-2j * np.pi * 500.0 * t)).reshape(-1, 240).mean(axis=1)
+    np.testing.assert_allclose(mixed[500.0], want, rtol=1e-4, atol=1e-4)
+    want2 = (x * np.exp(2j * np.pi * 440.0 * t)).reshape(-1, 240).mean(axis=1)
+    np.testing.assert_allclose(mixed[-440.0], want2, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(y, x.reshape(-1, 240).mean(axis=1), rtol=1e-6, atol=1e-6)
+
+
+def _min(minute, tones, hz=0.0, q="ok"):
+    return {"t": 3600 * 1000 + 60 * minute, "hz": hz, "q": q,
+            "tones": {f: {"hz": h, "snr": s} for f, (h, s) in tones.items()}}
+
+
+def test_split_takes_wwv_from_its_tone_when_wwvh_is_heard():
+    assert R.TONE_SCHEDULE[3] == (600, 500) and R.TONE_SCHEDULE[4] == (500, 600)
+    m = [_min(3, {600: (0.10, 40.0), 500: (-0.20, 35.0)}, hz=0.0)]
+    R.split_stations(m)
+    assert m[0]["src"] == "tone" and m[0]["hz"] == 0.10 and m[0]["q"] == "ok"
+    assert m[0]["hz_h"] == -0.20 and m[0]["snr_h"] == 35.0 and m[0]["hz_t"] == 0.10
+
+
+def test_split_ignores_wwvs_leak_into_wwvhs_tone():
+    m = [_min(3, {600: (0.10, 46.0), 500: (0.10, 21.0)}, hz=0.09)]   # 25 dB down: leak
+    R.split_stations(m)
+    assert m[0]["src"] == "carrier" and m[0]["hz"] == 0.09 and m[0]["hz_h"] is None
+
+
+def test_split_blends_where_wwvh_is_heard_and_wwv_sends_no_tone():
+    # 45: WWVH alone sends a tone; 0 and 59: nobody does
+    m = [_min(45, {500: (-0.2, 30.0)}, hz=-0.05)]
+    R.split_stations(m)
+    assert m[0]["q"] == "blend" and m[0]["src"] == "blend" and m[0]["hz_h"] == -0.2
+    seq = [_min(57, {600: (0.1, 40.0), 500: (-0.2, 30.0)}), _min(58, {500: (0.1, 40.0)}),
+           _min(59, {}), _min(60, {})]   # 59, then 0 of the next hour: no tones
+    for x in seq:
+        x["tones"] = x["tones"] or {500: {"hz": 0.0, "snr": 5.0}}      # measured, not heard
+    R.split_stations(seq)
+    assert seq[0]["src"] == "tone"
+    assert seq[1]["src"] == "carrier"       # WWV-only? no: 58 schedules WWVH 600, not heard
+    assert seq[2]["q"] == "blend" and seq[3]["q"] == "blend"   # WWVH heard nearby
+
+
+def test_split_leaves_a_quiet_hour_on_the_carrier():
+    # WWV's scheduled tone strong, WWVH's at the noise
+    seq = [_min(k, {R.TONE_SCHEDULE[k][0]: (0.1, 40.0), R.TONE_SCHEDULE[k][1]: (0.1, 8.0)})
+           for k in (20, 21, 22)] + [_min(29, {})]
+    seq[-1]["tones"] = {500: {"hz": 0.0, "snr": 3.0}}
+    R.split_stations(seq)
+    assert [x["src"] for x in seq] == ["carrier"] * 4 and all(x["q"] == "ok" for x in seq)
+
+
+def _am_stations(wwv_hz, wwvh_hz, wwvh_amp, depth=0.5):
+    """WWV and WWVH carriers with their scheduled tones, AM at ``depth``."""
+    def sig(t):
+        minute = (t // 60).astype(int) % 60
+        out = np.zeros(len(t), complex)
+        for col, hz, amp in ((0, wwv_hz, 1.0), (1, wwvh_hz, wwvh_amp)):
+            f = np.array([R.TONE_SCHEDULE[m][col] or 0 for m in minute], float)
+            mod = 1 + depth * np.where(f > 0, np.cos(2 * np.pi * f * t), 0.0)
+            out += amp * mod * np.exp(2j * np.pi * hz * t)
+        return out
+    return sig
+
+
+@needs_zstd
+def test_wwv_and_wwvh_apart_on_a_shared_channel(tmp_path):
+    e = (T0 // 3600) * 3600 + 1200                     # minutes 20-22: opposite tones
+    make_raw(tmp_path / "raw", "SHARED_10000", e, 180, [], noise=0.05,
+             extra=_am_stations(0.10, -0.12, 0.6))
+    s = src(tmp_path).series(10.0, e, e + 600)
+    pts = s["points"]
+    assert len(pts) == 3
+    for p in pts:
+        assert p["src"] == "tone" and p["ok"]
+        assert abs(p["hz"] - 0.10) < 0.01, p
+        assert abs(p["hzh"] - (-0.12)) < 0.01, p
+        assert p["ppbh"] == pytest.approx(p["hzh"] / 10e6 * 1e9, abs=1e-3)
+
+
+@needs_zstd
+def test_wwv_only_channel_measures_no_tones(tmp_path):
+    e = (T0 // 3600) * 3600 + 1200
+    make_raw(tmp_path / "raw", "WWV_20000", e, 60, [], noise=0.05,
+             extra=_am_stations(0.10, -0.12, 0.0))
+    (p,) = src(tmp_path).series(20.0, e, e + 600)["points"]
+    assert p.get("src", "carrier") == "carrier" and "hzh" not in p
+
+
+def test_peak_bin_snr_minus_17_6_db_is_carrier_over_noise_density():
+    """The page shows WWV's SNR in dB-Hz as the peak 1/60 Hz bin over the
+    median bin minus 10 log 40 (Hann noise bandwidth 1.5/60 Hz) minus
+    10 log(1/ln 2) (median of exponential bin powers)."""
+    import math
+    rng = np.random.default_rng(1)
+    t = np.arange(6000) / 100.0
+    corr = 10 * math.log10(60 / 1.5) + 10 * math.log10(1 / math.log(2))
+    for amp, cn0 in ((1.0, 20.0), (10.0, 40.0)):     # noise: unit variance at 100 Hz
+        got = np.median([R.measure_window(
+            amp * np.exp(2j * np.pi * 0.2 * t)
+            + np.sqrt(0.5) * (rng.standard_normal(6000) + 1j * rng.standard_normal(6000)),
+            100.0, 10.0)["snr"] for _ in range(20)])
+        assert got - corr == pytest.approx(cn0, abs=0.5)

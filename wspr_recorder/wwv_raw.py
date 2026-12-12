@@ -38,6 +38,35 @@ The method is the KPH session's (wwvcar.py, 2026-11-25), which found WWV
     (``two``): on 2.5, 5, 10 and 15 MHz WWVH shares the frequency, so a
     single peak there may be the two stations blended.
 
+WWVH (Kauai) shares 2.5, 5, 10 and 15 MHz, and within the centroid's
+width the two carriers blend.  On those channels each minute's AM tone
+sidebands are measured too: both stations send a 440, 500 or 600 Hz tone
+in most minutes, and in the minutes both send one their tones differ
+(``TONE_SCHEDULE``, from hf-timestd's wwv_constants: NIST SP 250-67).
+Each tone's sidebands (carrier +- the tone, both added) carry their own
+station's Doppler, so the tone minute gives WWV and WWVH apart:
+
+  * the raw IQ is also mixed down by +-440/500/600 Hz and boxcarred to
+    100 Hz in the same pass (the boxcar's nulls at multiples of 100 Hz
+    sink the carrier and the other tones), and measured as the carrier is;
+  * WWVH counts as heard (``wwvh``) when its tone is at least
+    ``TONE_MIN_SNR_DB`` over the noise and, where WWV sends a tone in the
+    same minute, no more than ``TONE_LEAK_DB`` below WWV's: each station's
+    tone leaks into the other tone about 23-26 dB down (KPH1 2026-12-12,
+    every channel), so a weaker "WWVH" is WWV;
+  * a minute with WWVH heard takes WWV's value from WWV's own tone
+    (``src`` 'tone'); with WWVH heard and no WWV tone that minute, the
+    carrier is both stations blended (``q`` 'blend', not used); otherwise
+    the carrier, 15-20 dB stronger than a tone (``src`` 'carrier').  A
+    minute with no tone at all takes WWVH as heard if it was in any tone
+    minute within ``TONE_CONTEXT_MIN`` minutes in the same file.
+  * WWVH's own Doppler (``hz_h``, ``snr_h``) is kept and plotted.
+
+On 10 MHz, 2026-12-12 18-21Z, WWVH's tones were 6 dB below WWV's and
+0.18 Hz from them, and WWV's tone agreed with WW0WWV better than the
+blended carrier (robust spread 8.6 against 11.9 ppb); on 5 MHz WWVH was
+not heard (only the leak, 25 dB down) and the carrier stays.
+
 hf-timestd's own L2 ``doppler_hz`` was used before; on hf-timestd 5.0.0 it
 is noise (KPH1, 24 h, every channel: mean ~0, std 0.04 Hz, lag-1
 autocorrelation 0.00, uncorrelated with the carrier), so ``TimestdWwv`` is
@@ -75,7 +104,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .ww0wwv import BAND_PAIRS, WwvSource
+from .ww0wwv import BAND_PAIRS, SHARED_MHZ, WwvSource
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +130,29 @@ TWO_CARRIER_DIP_DB = 3.0    # ... with a dip of this much between them
 CENTROID_HZ_PER_MHZ = 0.05  # the centroid's half-width: 0.05 Hz per MHz of carrier ...
 CENTROID_HZ_RANGE = (0.25, 1.5)  # ... kept within these
 CENTROID_DB = 20.0          # bins more than this below the peak are left out
-METHOD = "centroid1"        # files measured otherwise are measured again
+METHOD = "centroid1-tones1"  # files measured otherwise are measured again
+TONES_HZ = (440, 500, 600)  # AM tones whose sidebands are measured on shared channels
+TONE_MIN_SNR_DB = 15.0      # a tone weaker than this over the noise: not heard
+TONE_LEAK_DB = 15.0         # WWVH's tone more than this below WWV's: WWV's leak
+TONE_CONTEXT_MIN = 5        # a toneless minute: WWVH heard if within this many minutes
+# minute of the hour: (WWV's tone, WWVH's tone), Hz or None (hf-timestd
+# wwv_constants.TONE_SCHEDULE_500_600, NIST SP 250-67; WWV's column checked
+# against 25 MHz, WWV only, at KPH1 2026-12-12)
+TONE_SCHEDULE: Dict[int, Tuple[Optional[int], Optional[int]]] = {}
+for _m in range(60):
+    if _m in (0, 8, 9, 10, 14, 15, 18, 29, 30, 59):
+        TONE_SCHEDULE[_m] = (None, None)
+    elif _m == 1:
+        TONE_SCHEDULE[_m] = (600, 440)
+    elif _m == 2:
+        TONE_SCHEDULE[_m] = (440, 600)
+    elif _m in (16, 17, 19):
+        TONE_SCHEDULE[_m] = ({16: 500, 17: 600, 19: 600}[_m], None)
+    elif 43 <= _m <= 51:
+        TONE_SCHEDULE[_m] = (None, 500 if _m % 2 else 600)
+    else:
+        TONE_SCHEDULE[_m] = (600, 500) if _m % 2 else (500, 600)
+del _m
 GAPS_PCT = 99.0             # a file less complete than this: minutes "gaps"
 CHUNK_SAMPLES = 240 * 4000  # complex64 read at once: 7.7 MB
 SYNC_FILES = 2              # a request measures at most this many files itself
@@ -192,11 +243,24 @@ def decimate_stream(f, factor: int, max_samples: int,
     ``fmt`` is the sidecar's dtype: ``complex64``, or ``complex-f16``
     (hf-timestd's default archive: interleaved little-endian binary16 of
     each component times F16_SCALE)."""
+    return decimate_stream_mixed(f, factor, max_samples, chunk_samples, fmt)[0]
+
+
+def decimate_stream_mixed(f, factor: int, max_samples: int,
+                          chunk_samples: int = CHUNK_SAMPLES, fmt: str = DTYPE_C64,
+                          shifts: Sequence[float] = (), fs: Optional[float] = None
+                          ) -> Tuple[np.ndarray, Dict[float, np.ndarray]]:
+    """As decimate_stream, and also each of ``shifts`` (Hz): the stream
+    mixed by exp(-2 pi j shift t) (``fs`` its sample rate) before the same
+    boxcar, so what was at +shift Hz is at 0 Hz.  Returns (unshifted,
+    {shift: shifted})."""
     width = 4 if fmt == DTYPE_F16 else 8
     chunk = max(factor, chunk_samples // factor * factor)
     buf = bytearray(chunk * width)
     mv = memoryview(buf)
     out: List[np.ndarray] = []
+    mixed: Dict[float, List[np.ndarray]] = {sh: [] for sh in shifts}
+    tables: Dict[float, np.ndarray] = {}
     total = 0
     while total < max_samples:
         want = min(chunk, (max_samples - total) // factor * factor) * width
@@ -216,10 +280,25 @@ def decimate_stream(f, factor: int, max_samples: int,
             else:
                 x = np.frombuffer(buf, dtype="<c8", count=nblk * factor)
             out.append(x.reshape(nblk, factor).mean(axis=1, dtype=np.complex128))
+            for sh in shifts:
+                k = nblk * factor
+                # the mixer from the stream's sample index ``total``: a
+                # table per shift, rebuilt only if this chunk does not start
+                # where a whole number of its periods ends
+                tab = tables.get(sh)
+                if tab is None or len(tab) < k or (total * sh / fs) % 1:
+                    ph = (total * sh / fs) % 1.0
+                    tab = np.exp(-2j * np.pi * (ph + sh * np.arange(max(k, chunk)) / fs)
+                                 ).astype(np.complex64)
+                    if ph == 0:
+                        tables[sh] = tab
+                mixed[sh].append((x * tab[:k]).reshape(nblk, factor)
+                                 .mean(axis=1, dtype=np.complex128))
             total += nblk * factor
         if got < want:
             break
-    return np.concatenate(out) if out else np.zeros(0, np.complex128)
+    cat = lambda v: np.concatenate(v) if v else np.zeros(0, np.complex128)  # noqa: E731
+    return cat(out), {sh: cat(v) for sh, v in mixed.items()}
 
 
 def _parabola(logp: np.ndarray, i: int) -> float:
@@ -258,12 +337,30 @@ def measure_window(y: np.ndarray, rate: float = OUT_RATE, mhz: Optional[float] =
     its hump, see the module notes; ``hz_peak`` the refined peak), ``snr``
     (the peak in dB over the median noise), and ``hz2``/``snr2`` when a
     second peak is resolved within the search window (else None)."""
+    P, sp = _power(y, rate)
+    return _measure_power(P, sp, mhz)
+
+
+def _power(y: np.ndarray, rate: float) -> Tuple[np.ndarray, "_Spec"]:
     key = (len(y), rate)
     sp = _SPECS.get(key)
     if sp is None:
         sp = _SPECS[key] = _Spec(len(y), rate)
     F = np.fft.fftshift(np.fft.fft(y * sp.win, NFFT))
-    P = (F.real ** 2 + F.imag ** 2) + 1e-300
+    return (F.real ** 2 + F.imag ** 2) + 1e-300, sp
+
+
+def tone_window(usb: np.ndarray, lsb: np.ndarray, rate: float = OUT_RATE,
+                mhz: Optional[float] = None) -> dict:
+    """One tone's two sidebands in one window, each mixed to 0 Hz: their
+    powers added, measured as the carrier is (``hz``, ``snr``)."""
+    Pu, sp = _power(usb, rate)
+    Pl, _ = _power(lsb, rate)
+    r = _measure_power(Pu + Pl, sp, mhz)
+    return {"hz": r["hz"], "snr": r["snr"]}
+
+
+def _measure_power(P: np.ndarray, sp: "_Spec", mhz: Optional[float]) -> dict:
     noise = float(np.median(P[sp.noise])) if sp.noise.any() else 0.0
     idx = sp.search
     i = int(idx[np.argmax(P[idx])])
@@ -312,8 +409,53 @@ def quality(m: dict, gaps: bool) -> str:
     return "gaps" if gaps else "ok"
 
 
+def split_stations(minutes: List[dict]) -> None:
+    """Decide, per minute of one file, which station the value is (in
+    place; see the module notes).  Each dict has ``t``, ``hz``, ``q`` and,
+    on a shared channel, ``tones``: {tone Hz: {"hz", "snr"}}.  Sets
+    ``src``, ``hz_h``/``snr_h`` (WWVH), ``hz_t``/``snr_t`` (WWV's tone),
+    and may change ``hz`` and ``q``."""
+    heard: Dict[int, Optional[bool]] = {}
+    for k, m in enumerate(minutes):
+        m.setdefault("src", "carrier")
+        for key in ("hz_h", "snr_h", "hz_t", "snr_t"):
+            m.setdefault(key, None)
+        tones = m.get("tones")
+        if not tones:
+            continue
+        a, b = TONE_SCHEDULE[(int(m["t"]) // 60) % 60]
+        tw = tones.get(a) if a else None
+        th = tones.get(b) if b else None
+        ok_w = bool(tw) and _finite(tw["snr"]) and tw["snr"] >= TONE_MIN_SNR_DB
+        ok_h = bool(th) and _finite(th["snr"]) and th["snr"] >= TONE_MIN_SNR_DB
+        if ok_h and ok_w and th["snr"] < tw["snr"] - TONE_LEAK_DB:
+            ok_h = False                              # WWV's leak, not WWVH
+        if ok_w:
+            m["hz_t"], m["snr_t"] = tw["hz"], tw["snr"]
+        if ok_h:
+            m["hz_h"], m["snr_h"] = th["hz"], th["snr"]
+        heard[k] = ok_h if (a or b) else None
+    for k, m in enumerate(minutes):
+        if not m.get("tones"):
+            continue
+        h = heard.get(k)
+        if h is None:                                 # no tone this minute: look around
+            near = [heard[j] for j in range(k - TONE_CONTEXT_MIN, k + TONE_CONTEXT_MIN + 1)
+                    if heard.get(j) is not None]
+            h = any(near)
+        if not h:
+            continue
+        if m["hz_t"] is not None:
+            m["hz"], m["src"] = m["hz_t"], "tone"
+        elif m["q"] in ("ok", "gaps"):
+            m["q"], m["src"] = "blend", "blend"
+        else:
+            m["src"] = "blend"
+
+
 def measure_decimated(y: np.ndarray, rate: float, t0: float, offset_hz: float = 0.0,
-                      gaps: bool = False, mhz: Optional[float] = None) -> List[dict]:
+                      gaps: bool = False, mhz: Optional[float] = None,
+                      mixed: Optional[Dict[float, np.ndarray]] = None) -> List[dict]:
     """One row per whole minute of ``y`` (decimated IQ starting at epoch
     ``t0``): ``t``, ``hz`` (from nominal: the peak plus ``offset_hz``),
     ``snr``, ``q``, ``hz2``, ``snr2``."""
@@ -324,10 +466,24 @@ def measure_decimated(y: np.ndarray, rate: float, t0: float, offset_hz: float = 
         if not _finite(r["hz"]):
             continue                                   # never written
         q = quality(r, gaps)
-        rows.append({"t": int(round(t0 + 60 * m)), "hz": r["hz"] + offset_hz,
-                     "snr": r["snr"], "q": q,
-                     "hz2": None if r["hz2"] is None else r["hz2"] + offset_hz,
-                     "snr2": r["snr2"]})
+        row = {"t": int(round(t0 + 60 * m)), "hz": r["hz"] + offset_hz,
+               "snr": r["snr"], "q": q,
+               "hz2": None if r["hz2"] is None else r["hz2"] + offset_hz,
+               "snr2": r["snr2"]}
+        if mixed:
+            row["tones"] = {}
+            for f in TONES_HZ:
+                up, lo = mixed.get(float(f)), mixed.get(float(-f))
+                if up is None or lo is None or len(up) < (m + 1) * n or len(lo) < (m + 1) * n:
+                    continue
+                tr = tone_window(up[m * n:(m + 1) * n], lo[m * n:(m + 1) * n], rate, mhz)
+                if _finite(tr["hz"]):
+                    row["tones"][f] = {"hz": tr["hz"] + offset_hz, "snr": tr["snr"]}
+        rows.append(row)
+    if mixed:
+        split_stations(rows)
+        for row in rows:
+            row.pop("tones", None)
     return rows
 
 
@@ -337,6 +493,11 @@ def read_sidecar(json_path: str) -> dict:
     if not isinstance(meta, dict):
         raise ValueError("sidecar is not an object")
     return meta
+
+
+def is_shared(mhz: float) -> bool:
+    """WWVH shares this frequency (2.5, 5, 10, 15 MHz)."""
+    return any(abs(mhz - s) < 1e-6 for s in SHARED_MHZ)
 
 
 def nominal_offset_hz(meta: dict, mhz: float) -> float:
@@ -406,7 +567,10 @@ def measure_file(bin_path: str, meta: dict, mhz: float, zstd: str = "zstd") -> d
         dog.daemon = True
         dog.start()
         try:
-            y = decimate_stream(proc.stdout, factor, max_samples, fmt=fmt)
+            shifts = ([float(s * f) for f in TONES_HZ for s in (1, -1)]
+                      if is_shared(mhz) else [])
+            y, mixed = decimate_stream_mixed(proc.stdout, factor, max_samples, fmt=fmt,
+                                             shifts=shifts, fs=fs)
         except OSError as exc:
             proc.kill()
             raise TransientError(f"reading zstd's output: {exc}") from None
@@ -433,7 +597,8 @@ def measure_file(bin_path: str, meta: dict, mhz: float, zstd: str = "zstd") -> d
             raise TransientError(msg)
         if len(y) < int(60 * OUT_RATE):
             raise CorruptFile(f"short payload: {len(y) * factor} samples, not one minute")
-        rows = measure_decimated(y, OUT_RATE, t0, nominal_offset_hz(meta, mhz), gaps, mhz)
+        rows = measure_decimated(y, OUT_RATE, t0, nominal_offset_hz(meta, mhz), gaps, mhz,
+                                 mixed or None)
         c1 = resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu = (time.thread_time() - tt0) + (c1.ru_utime - c0.ru_utime) + (c1.ru_stime - c0.ru_stime)
     return {"rows": rows, "cpu_s": cpu}
@@ -452,6 +617,7 @@ CREATE TABLE IF NOT EXISTS files (
 CREATE TABLE IF NOT EXISTS minutes (
     channel TEXT NOT NULL, t INTEGER NOT NULL, hz REAL NOT NULL, snr REAL,
     q TEXT NOT NULL, hz2 REAL, snr2 REAL, file_epoch INTEGER NOT NULL,
+    src TEXT, hz_h REAL, snr_h REAL, hz_t REAL, snr_t REAL,
     PRIMARY KEY (channel, t));
 """
 
@@ -508,6 +674,11 @@ class CarrierStore:
             cols = [r[1] for r in con.execute("PRAGMA table_info(files)")]
             if "method" not in cols:
                 con.execute("ALTER TABLE files ADD COLUMN method TEXT")
+            mcols = [r[1] for r in con.execute("PRAGMA table_info(minutes)")]
+            for c, typ in (("src", "TEXT"), ("hz_h", "REAL"), ("snr_h", "REAL"),
+                           ("hz_t", "REAL"), ("snr_t", "REAL")):
+                if c not in mcols:
+                    con.execute(f"ALTER TABLE minutes ADD COLUMN {c} {typ}")
             # Files refused before complex-f16 was readable get measured now.
             con.execute("DELETE FROM files WHERE error LIKE '%unsupported sample format%'")
             con.commit()
@@ -536,8 +707,10 @@ class CarrierStore:
         with self._use(write=True) as con:
             con.execute("DELETE FROM minutes WHERE channel=? AND file_epoch=?", (channel, epoch))
             con.executemany(
-                "INSERT OR REPLACE INTO minutes VALUES (?,?,?,?,?,?,?,?)",
-                [(channel, r["t"], r["hz"], r["snr"], r["q"], r["hz2"], r["snr2"], epoch)
+                "INSERT OR REPLACE INTO minutes (channel, t, hz, snr, q, hz2, snr2, file_epoch, "
+                "src, hz_h, snr_h, hz_t, snr_t) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [(channel, r["t"], r["hz"], r["snr"], r["q"], r["hz2"], r["snr2"], epoch,
+                  r.get("src"), r.get("hz_h"), r.get("snr_h"), r.get("hz_t"), r.get("snr_t"))
                  for r in rows if _finite(r.get("hz"))])
             con.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (channel, epoch, size, mtime_ns, completeness, len(rows), error,
@@ -546,7 +719,8 @@ class CarrierStore:
 
     def minutes(self, channel: str, t0: float, t1: float) -> List[tuple]:
         with self._use() as con:
-            return con.execute("SELECT t, hz, snr, q, hz2, snr2 FROM minutes WHERE channel=? "
+            return con.execute("SELECT t, hz, snr, q, hz2, snr2, src, hz_h, snr_h "
+                               "FROM minutes WHERE channel=? "
                                "AND t >= ? AND t < ? ORDER BY t",
                                (channel, int(t0), int(np.ceil(t1)))).fetchall()
 
@@ -846,7 +1020,8 @@ class RawBufferWwv(WwvSource):
                 elif r:                       # kept even if the cache could not take them
                     for row in r:
                         fresh[row["t"]] = (row["t"], row["hz"], row["snr"], row["q"],
-                                           row["hz2"], row["snr2"])
+                                           row["hz2"], row["snr2"], row.get("src"),
+                                           row.get("hz_h"), row.get("snr_h"))
         elif todo:
             self.enqueue(ch, mhz, todo)
         dberr = None
@@ -859,7 +1034,7 @@ class RawBufferWwv(WwvSource):
         merged.update({t: r for t, r in fresh.items() if t0 <= t < t1})
         nominal = mhz * 1e6
         pts = []
-        for t, hz, snr, q, hz2, snr2 in (merged[k] for k in sorted(merged)):
+        for t, hz, snr, q, hz2, snr2, srcv, hzh, snrh in (merged[k] for k in sorted(merged)):
             if not _finite(hz):
                 continue
             if not _finite(snr):
@@ -870,6 +1045,11 @@ class RawBufferWwv(WwvSource):
             if _finite(hz2):
                 p.update({"hz2": round(hz2, 6), "ppb2": round(hz2 / nominal * 1e9, 4),
                           "snr2": round(snr2, 2) if _finite(snr2) else None})
+            if srcv:
+                p["src"] = srcv
+            if _finite(hzh):
+                p.update({"hzh": round(hzh, 6), "ppbh": round(hzh / nominal * 1e9, 4),
+                          "snrh": round(snrh, 2) if _finite(snrh) else None})
             pts.append(p)
         pend = self.pending(ch, t0, t1) + waiting
         out = self._none("", mhz)
