@@ -1005,7 +1005,7 @@ Doppler is in parts per billion of each nominal frequency, so the two compare di
 <span style="color:var(--acc)">&#9473;</span> WWV, one value per minute: the centre of its carrier's hump in that minute's spectrum (power-weighted, within 0.05 Hz per MHz of the peak), measured on hf-timestd's raw IQ (faint dots: too weak or at the edge, not used; small rings: a second carrier). Click a WW0WWV point for that cycle.
 On 2.5, 5, 10 and 15 MHz WWVH shares the frequency (<b>WWV+WWVH</b>): when both fall within the hump's width the value is their power-weighted mean (a ring marks a second resolved peak).
 <b>ppb</b> is the comparison; <b>Hz</b> shows each signal's own offset from its nominal, as other charts do, but Hz at different carrier frequencies do not compare directly.
-Signal levels are dBm at the antenna feed: wsprd's SNR plus the station's calibrated noise floor (wspr-recorder's noise rows, the same calibration as its wsprdaemon noise graphs).
+Signal levels are dBm at the antenna feed: wsprd's SNR plus the station's calibrated noise floor (wspr-recorder's noise rows, the same calibration as its wsprdaemon noise graphs). The noise floor is plotted as a density, dBm/Hz; the signal is WW0WWV's carrier power, dBm. They share the axis, but subtract them only after adding 34 dB (10 log 2500) to the noise, as wsprd's SNR does.
 <b>fixed</b> scale: Doppler &plusmn;1 Hz (in ppb: &plusmn;1 Hz at the WW0WWV band), SNR and dBm over 100 dB with a line every 10 dB; points beyond the scale sit on its edge. <b>auto</b> fits each chart to its data.
 WWV's carrier is searched within &plusmn;1.5 Hz of nominal (dashed lines); a hollow square marks a cycle where WWV may be aliased (WW0WWV outside that window, or WWV near its edge), and no difference is given for it.</p>
 <div id="pairs"></div>
@@ -1118,9 +1118,9 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
   S=dbScale(ws.map(p=>p[1]).concat(ss.map(p=>p[1])));
   A=frame(sn,xr,S.yr,xt.map(t=>[t[0],"",""]),"SNR, dB: WW0WWV wsprd (2500 Hz, squares); WWV "+(wv.reliable===false?"hf-timestd tick SNR":"carrier peak over median noise (1/60 Hz bins, line)"),{yt:S.yt});
   clip(A);series(A,{kind:"line",pts:ws,color:cv,gap:180,lw:1.5});series(A,{kind:"sq",pts:ss,color:cw,r:3});A.g.restore();
-  const ls=cyc.filter(c=>c.level_dbm!=null).map(c=>[c.epoch+60,c.level_dbm]),ns=cyc.filter(c=>c.noise_dbm_2500!=null).map(c=>[c.epoch+60,c.noise_dbm_2500]);
+  const ls=cyc.filter(c=>c.level_dbm!=null).map(c=>[c.epoch+60,c.level_dbm]),ns=cyc.filter(c=>c.noise_dbm_hz!=null).map(c=>[c.epoch+60,c.noise_dbm_hz]);
   S=dbScale(ls.map(p=>p[1]).concat(ns.map(p=>p[1])));
-  A=frame(card.querySelector(".lvlc"),xr,S.yr,xt.map(t=>[t[0],"",""]),"Signal, dBm: WW0WWV (squares); noise floor in 2500 Hz (grey)",{yt:S.yt});
+  A=frame(card.querySelector(".lvlc"),xr,S.yr,xt.map(t=>[t[0],"",""]),"WW0WWV signal, dBm (squares); noise floor, dBm/Hz (grey)",{yt:S.yt});
   clip(A);series(A,{kind:"line",pts:ns,color:css("--muted"),gap:600,lw:1.5});series(A,{kind:"sq",pts:ls,color:cw,r:3});A.g.restore();};
   card._redraw();
   dop.onclick=e=>{const m=dop._map,r=dop.getBoundingClientRect(),px=e.clientX-r.left;let best=null,bd=12;
@@ -1154,8 +1154,8 @@ async function drill(b,c,card){const el=card.querySelector(".drill");el.hidden=f
  const ts=(d.track?d.track.points:[]).filter(p=>p.snr!=null).map(p=>[p.t-E,p.snr]),wsn=wv.points.filter(p=>p.t>=E-60&&p.t<E+180).map(p=>[p.t-E,p.t-E+60,p.snr]);
  let S=dbScale(ts.map(p=>p[1]).concat(wsn.map(p=>p[2])));A=frame(el.querySelector(".dsnr"),xr,S.yr,xt,"SNR, dB",{yt:S.yt});
  clip(A);series(A,{kind:"step",pts:wsn,color:cv,lw:3});series(A,{kind:"line",pts:ts,color:cw});A.g.restore();
- const tl=(d.track?d.track.points:[]).filter(p=>p.level_dbm!=null).map(p=>[p.t-E,p.level_dbm]),n25=d.noise_dbm_2500;
- S=dbScale(tl.map(p=>p[1]).concat(n25!=null?[n25]:[]));A=frame(el.querySelector(".dlvl"),xr,S.yr,xt,tl.length?"Signal, dBm (window SNR + noise); grey: noise in 2500 Hz":"Signal, dBm: no noise row for this cycle",{yt:S.yt});
+ const tl=(d.track?d.track.points:[]).filter(p=>p.level_dbm!=null).map(p=>[p.t-E,p.level_dbm]),n25=d.noise_dbm_hz;
+ S=dbScale(tl.map(p=>p[1]).concat(n25!=null?[n25]:[]));A=frame(el.querySelector(".dlvl"),xr,S.yr,xt,tl.length?"Signal, dBm (window SNR + noise); grey: noise floor, dBm/Hz":"Signal, dBm: no noise row for this cycle",{yt:S.yt});
  clip(A);if(n25!=null)series(A,{kind:"hline",y:n25,color:css("--muted"),lw:1});series(A,{kind:"line",pts:tl,color:cw});A.g.restore();
  try{const buf=await (await fetch("/file?path="+encodeURIComponent(d.path))).arrayBuffer();const cr=parseWav(buf);const rf=(m.dial_mhz!=null&&m.ref_hz!=null)?m.dial_mhz*1e6+m.ref_hz:d.rf_hz;
   drawSpec(cr,el.querySelector(".dspec"),{off:rf-d.nominal_hz,yr:[-1.5,1.5],xr:[0,120],label:"WW0WWV, Hz from nominal "+num(d.nominal_hz,3)});}catch(e){}
