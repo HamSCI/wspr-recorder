@@ -966,8 +966,8 @@ PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WW0WWV vs WWV</title>
 <style>
-:root{--bg:#fbfbfa;--fg:#1d1f21;--muted:#6b6f75;--line:#dcdfe3;--card:#fff;--acc:#1f6fb5;--a2:#d9730d;--sel:#e8f1fa;--zero:#9aa0a6}
-@media (prefers-color-scheme: dark){:root{--bg:#16181b;--fg:#e6e6e6;--muted:#9aa0a6;--line:#2c3036;--card:#1e2125;--acc:#6fb3f2;--a2:#f2a35e;--sel:#203040;--zero:#5b6067}}
+:root{--bg:#fbfbfa;--fg:#1d1f21;--muted:#6b6f75;--line:#dcdfe3;--card:#fff;--acc:#1f6fb5;--a2:#d9730d;--hh:#8e44ad;--sel:#e8f1fa;--zero:#9aa0a6}
+@media (prefers-color-scheme: dark){:root{--bg:#16181b;--fg:#e6e6e6;--muted:#9aa0a6;--line:#2c3036;--card:#1e2125;--acc:#6fb3f2;--a2:#f2a35e;--hh:#c58af9;--sel:#203040;--zero:#5b6067}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,-apple-system,Segoe UI,sans-serif}
 header{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}
 h1{font-size:16px;margin:0 8px 0 0}h2{font-size:15px;margin:0}label{color:var(--muted);font-size:12px;margin-right:4px}
@@ -1003,9 +1003,12 @@ canvas{width:100%;display:block;margin-top:8px}canvas.click{cursor:crosshair}.le
 Doppler is in parts per billion of each nominal frequency, so the two compare directly: on a shared path they should move together.
 <span style="color:var(--a2)">&#9632;</span> WW0WWV, one point per WSPR cycle (its whole transmission);
 <span style="color:var(--acc)">&#9473;</span> WWV, one value per minute: the centre of its carrier's hump in that minute's spectrum (power-weighted, within 0.05 Hz per MHz of the peak), measured on hf-timestd's raw IQ (faint dots: too weak or at the edge, not used; small rings: a second carrier). Click a WW0WWV point for that cycle.
-On 2.5, 5, 10 and 15 MHz WWVH shares the frequency (<b>WWV+WWVH</b>): when both fall within the hump's width the value is their power-weighted mean (a ring marks a second resolved peak).
+On 2.5, 5, 10 and 15 MHz WWVH (Kauai) shares the frequency (<b>WWV+WWVH</b>). There the two stations are told apart by their audio tones: in most minutes one sends 500 Hz and the other 600 Hz (or 440 Hz), and each tone's sidebands carry its own station's Doppler.
+<span style="color:var(--hh)">&#9679;</span> WWVH, from its tone, wherever it is heard (its tone within 15 dB of WWV's; weaker is WWV's own leak). In those minutes WWV's value comes from WWV's tone, not the carrier; a minute with WWVH heard and no WWV tone is the two blended and shows faint, unused. Where WWVH is not heard, WWV is the carrier as before.
+Where WWVH's tone is too weak to count, any WWVH left in the carrier within the hump's width is averaged in by power (a ring marks a second resolved peak).
 <b>ppb</b> is the comparison; <b>Hz</b> shows each signal's own offset from its nominal, as other charts do, but Hz at different carrier frequencies do not compare directly.
-Signal levels are dBm at the antenna feed: wsprd's SNR plus the station's calibrated noise floor (wspr-recorder's noise rows, the same calibration as its wsprdaemon noise graphs). The noise floor is plotted as a density, dBm/Hz; the signal is WW0WWV's carrier power, dBm. They share the axis, but subtract them only after adding 34 dB (10 log 2500) to the noise, as wsprd's SNR does.
+SNR is the carrier over the noise density, dB-Hz (C/N0): WW0WWV's is wsprd's SNR + 34 dB (wsprd measures against the noise in 2500 Hz); WWV's is its carrier's peak 1/60 Hz bin over the median bin, &minus;17.6 dB for that bin's noise bandwidth.
+Signal levels are dBm at the antenna feed: SNR plus the station's calibrated noise floor (wspr-recorder's noise rows, the same calibration as its wsprdaemon noise graphs). The noise floor is plotted as a density, dBm/Hz; the signal is WW0WWV's carrier power, dBm. Signal dBm minus noise dBm/Hz is the SNR chart's dB-Hz.
 <b>fixed</b> scale: Doppler &plusmn;1 Hz (in ppb: &plusmn;1 Hz at the WW0WWV band), SNR and dBm over 100 dB with a line every 10 dB; points beyond the scale sit on its edge. <b>auto</b> fits each chart to its data.
 WWV's carrier is searched within &plusmn;1.5 Hz of nominal (dashed lines); a hollow square marks a cycle where WWV may be aliased (WW0WWV outside that window, or WWV near its edge), and no difference is given for it.</p>
 <div id="pairs"></div>
@@ -1018,7 +1021,7 @@ WWV's carrier is searched within &plusmn;1.5 Hz of nominal (dashed lines); a hol
 <span><label><input type="checkbox" id="overlay"> overlay spots (Doppler in ppb)</label></span>
 </div>
 <main>
-<section class="card"><div class="tablewrap"><table><thead><tr><th>Call</th><th>Message</th><th class="num">SNR</th><th class="num">Frequency, Hz</th><th class="num">Spread, Hz</th><th>Mode</th></tr></thead><tbody id="spots"></tbody></table></div><p id="count" class="muted"></p></section>
+<section class="card"><div class="tablewrap"><table><thead><tr><th>Call</th><th>Message</th><th class="num" title="carrier over noise density">SNR, dB-Hz</th><th class="num">Frequency, Hz</th><th class="num">Spread, Hz</th><th>Mode</th></tr></thead><tbody id="spots"></tbody></table></div><p id="count" class="muted"></p></section>
 <section class="card"><div id="info" class="muted">Pick a spot to plot its carrier.</div>
 <canvas id="spec" height="220" aria-label="Spectrogram"></canvas>
 <canvas id="dop" height="220" aria-label="Doppler"></canvas><div class="legend" id="legend"></div>
@@ -1035,6 +1038,13 @@ function css(n){return getComputedStyle(document.body).getPropertyValue(n).trim(
 const COLORS=["#1f6fb5","#d9730d","#2a9d55","#b5341f","#7a4fb5","#8a6d1f","#1f8f9a"];
 let spotsData=[], overlay=[], view="compare", cmp=null, sel={}, unit="ppb", scale="fixed";
 function uKey(){return unit==="hz"?"hz":"ppb";}
+// SNR as carrier over noise density, dB-Hz (C/N0).  wsprd's SNR is over
+// the noise in 2500 Hz: + 10 log 2500.  WWV's is its peak 1/60 Hz bin over
+// the median bin (60 s Hann window, noise bandwidth 1.5/60 Hz; a median
+// of exponential bin powers is ln 2 of their mean): - 10 log(40) - 10 log(1/ln 2).
+const DB_2500=10*Math.log10(2500),DB_WWV_BIN=10*Math.log10(60/1.5)+10*Math.log10(1/Math.LN2);
+function dbhz2500(v){return v==null||!isFinite(v)?null:Number(v)+DB_2500;}
+function dbhzWwv(v){return v==null||!isFinite(v)?null:Number(v)-DB_WWV_BIN;}
 function uLabel(){return unit==="hz"?"Offset, Hz from nominal (each signal its own)":"Doppler, ppb from nominal";}
 async function j(url){const r=await fetch(url);if(!r.ok)throw new Error(url+": "+r.status);return r.json();}
 function opt(sel,v,t){const o=document.createElement("option");o.value=v;o.textContent=t??v;sel.appendChild(o);}
@@ -1104,19 +1114,20 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
    +(nal?' &middot; <span class="warn">WWV may be aliased in '+esc(nal)+" cycle"+(nal===1?"":"s")+"</span> (hollow squares; no difference given)":"")+"</div>"
    +'<canvas class="click dopc" height="300" aria-label="Doppler over the day"></canvas><canvas class="snrc" height="260" aria-label="SNR over the day"></canvas><canvas class="lvlc" height="260" aria-label="Signal level over the day"></canvas>'
    +'<div class="sub">Level: '+(lv.available?"calibration from "+esc(lv.source)+(lv.reason?" &middot; "+esc(lv.reason):""):'<span class="warn">no WW0WWV level</span>: '+esc(lv.reason))+" &middot; WWV: "+esc(lv.wwv||"")+"</div>"
-   +'<div class="legend"><span><i class="sw" style="background:'+esc(cw)+'"></i>WW0WWV '+esc(b.band)+' m, whole transmission</span><span><i class="sw" style="background:'+esc(cv)+'"></i>WWV '+esc(b.wwv_mhz)+' MHz, per minute</span></div><div class="drill" hidden></div>';
+   +'<div class="legend"><span><i class="sw" style="background:'+esc(cw)+'"></i>WW0WWV '+esc(b.band)+' m, whole transmission</span><span><i class="sw" style="background:'+esc(cv)+'"></i>WWV '+esc(b.wwv_mhz)+' MHz, per minute</span>'+(wv.points.some(p=>p.hzh!=null)?'<span><i class="sw" style="background:'+esc(css("--hh"))+'"></i>WWVH '+esc(b.wwv_mhz)+' MHz, from its tone ('+esc(wv.points.filter(p=>p.hzh!=null).length)+' minutes)</span>':"")+'</div><div class="drill" hidden></div>';
   box.appendChild(card);
   const dop=card.querySelector(".dopc"),sn=card.querySelector(".snrc");
   card._redraw=()=>{
+  const wh=wv.points.filter(p=>p[K+"h"]!=null).map(p=>[p.t+30,p[K+"h"]]),ch=css("--hh");
   const wp=wv.points.filter(p=>p.ok!==false).map(p=>[p.t+30,p[K]]),wbad=wv.points.filter(p=>p.ok===false).map(p=>[p.t+30,p[K]]),w2=wv.points.filter(p=>p.two&&p.ok!==false).map(p=>[p.t+30,p[K+"2"]]),sp=cyc.filter(c=>!c.wwv_alias).map(c=>[c.epoch+60,c[K]]),ap=cyc.filter(c=>c.wwv_alias).map(c=>[c.epoch+60,c[K]]);
   let S=dopScale(wp.map(p=>p[1]).concat(sp.map(p=>p[1]),ap.map(p=>p[1])),b.nominal_hz,unit==="hz"?0.05:5);
   let A=frame(dop,xr,S.yr,xt,uLabel()+(scale==="fixed"?(unit==="hz"?", \u00b11 Hz":", \u00b11 Hz at "+b.band+" m"):"")+" (dashed: WWV's alias limit)",{two:true,yt:S.yt});
   clip(A);if(lim){series(A,{kind:"hline",y:lim,color:css("--muted"),lw:1});series(A,{kind:"hline",y:-lim,color:css("--muted"),lw:1});}
-  series(A,{kind:"dot",pts:wbad,color:css("--zero"),r:1});series(A,{kind:"line",pts:wp,color:cv,gap:180,lw:1.2});series(A,{kind:"dot",pts:wp,color:cv,r:1.2});series(A,{kind:"ring",pts:w2,color:cv,r:2.5});series(A,{kind:"sq",pts:sp,color:cw,r:3});series(A,{kind:"hollow",pts:ap,color:cw,r:3});
+  series(A,{kind:"dot",pts:wbad,color:css("--zero"),r:1});series(A,{kind:"line",pts:wp,color:cv,gap:180,lw:1.2});series(A,{kind:"dot",pts:wp,color:cv,r:1.2});series(A,{kind:"ring",pts:w2,color:cv,r:2.5});series(A,{kind:"line",pts:wh,color:ch,gap:180,lw:1});series(A,{kind:"dot",pts:wh,color:ch,r:1.6});series(A,{kind:"sq",pts:sp,color:cw,r:3});series(A,{kind:"hollow",pts:ap,color:cw,r:3});
   if(sel[b.band])series(A,{kind:"line",pts:[[sel[b.band],-1e9],[sel[b.band],1e9]],color:css("--muted"),lw:1});A.g.restore();
-  const ws=wv.points.filter(p=>p.snr!=null).map(p=>[p.t+30,p.snr]),ss=cyc.filter(c=>c.snr_wsprd!=null).map(c=>[c.epoch+60,Number(c.snr_wsprd)]);
+  const tick=wv.reliable===false,ws=wv.points.filter(p=>p.snr!=null).map(p=>[p.t+30,tick?p.snr:dbhzWwv(p.snr)]),ss=cyc.filter(c=>c.snr_wsprd!=null).map(c=>[c.epoch+60,dbhz2500(c.snr_wsprd)]);
   S=dbScale(ws.map(p=>p[1]).concat(ss.map(p=>p[1])));
-  A=frame(sn,xr,S.yr,xt.map(t=>[t[0],"",""]),"SNR, dB: WW0WWV wsprd (2500 Hz, squares); WWV "+(wv.reliable===false?"hf-timestd tick SNR":"carrier peak over median noise (1/60 Hz bins, line)"),{yt:S.yt});
+  A=frame(sn,xr,S.yr,xt.map(t=>[t[0],"",""]),"SNR, dB-Hz (carrier over noise density): WW0WWV, squares; WWV carrier, line"+(tick?" (WWV: hf-timestd tick SNR, dB, not dB-Hz)":""),{yt:S.yt});
   clip(A);series(A,{kind:"line",pts:ws,color:cv,gap:180,lw:1.5});series(A,{kind:"sq",pts:ss,color:cw,r:3});A.g.restore();
   const ls=cyc.filter(c=>c.level_dbm!=null).map(c=>[c.epoch+60,c.level_dbm]),ns=cyc.filter(c=>c.noise_dbm_hz!=null).map(c=>[c.epoch+60,c.noise_dbm_hz]);
   S=dbScale(ls.map(p=>p[1]).concat(ns.map(p=>p[1])));
@@ -1133,14 +1144,14 @@ async function drill(b,c,card){const el=card.querySelector(".drill");el.hidden=f
  const s=d.summary||{},m=d.meta||{},wv=d.wwv||{points:[]},cw=css("--a2"),cv=css("--acc"),list=bandCycles(b),i=list.indexOf(c);
  const diff=d.diff_ppb;
  el.innerHTML='<div class="dinfo"><button class="dp" title="Earlier cycle">&#9664;</button> <button class="dn" title="Later cycle">&#9654;</button> <b>'+esc(b.band)+" m, "+esc(hhmm(d.hhmm))+" UTC</b> ("+esc(pst(d.epoch))+" PST) &middot; "+esc(m.message)+" &middot; "+esc(d.receiver)
-  +" &middot; SNR "+esc(sgn(m.snr,0))+" dB (wsprd)<br>WW0WWV over the transmission <b>"+esc(sgn(s.ppb,2))+" ppb</b> ("+esc(sgn(s.hz*1000,1))+" mHz) &middot; WWV "+esc(d.wwv_mhz)+" MHz over the same minutes <b>"
+  +" &middot; SNR "+esc(num(dbhz2500(m.snr),0))+" dB-Hz<br>WW0WWV over the transmission <b>"+esc(sgn(s.ppb,2))+" ppb</b> ("+esc(sgn(s.hz*1000,1))+" mHz) &middot; WWV "+esc(d.wwv_mhz)+" MHz over the same minutes <b>"
   +(d.wwv_ppb!=null?esc(sgn(d.wwv_ppb,2))+" ppb</b> ("+esc(d.wwv_blend||"WWV")+", "+esc(wv.channel)+", "+esc(wv.source)+")":'</b><span class="warn">no WWV data</span> ('+esc(wv.reason)+")")
   +(d.wwv_unreliable?' &middot; <b class="warn">WWV value unreliable (hf-timestd L2 doppler_hz); no difference given</b>':"")
   +(d.wwv_two?' &middot; <b class="warn">two carriers</b> in WWV\'s spectrum'+(d.wwv_blend==="WWV+WWVH"?" (WWV and WWVH?)":"")+"; the stronger is used":"")
   +(d.wwv_alias?' &middot; <b class="warn">WWV may be aliased</b> (WWV '+esc(d.wwv_mhz)+" MHz is searched only within &plusmn;"+esc(num(d.wwv_limit_ppb,1))+" ppb; no difference given)":"")
   +(diff!=null?" &middot; difference <b>"+esc(sgn(diff,2))+" ppb</b>":"")
   +(d.wwv_hz!=null?" &middot; WWV offset "+esc(sgn(d.wwv_hz*1000,1))+" mHz":"")
-  +"<br>WW0WWV level "+(d.level_dbm!=null?"<b>"+esc(num(d.level_dbm,1))+" dBm</b> (wsprd SNR "+esc(sgn(m.snr,0))+" dB + noise "+esc(num(d.noise_dbm_hz,1))+" dBm/Hz, "+esc(d.noise_kind)+", over 2500 Hz)":'<span class="warn">unknown</span> ('+esc((d.levels||{}).reason||"no noise row for this cycle")+")")
+  +"<br>WW0WWV level "+(d.level_dbm!=null?"<b>"+esc(num(d.level_dbm,1))+" dBm</b> (SNR "+esc(num(dbhz2500(m.snr),1))+" dB-Hz + noise "+esc(num(d.noise_dbm_hz,1))+" dBm/Hz, "+esc(d.noise_kind)+")":'<span class="warn">unknown</span> ('+esc((d.levels||{}).reason||"no noise row for this cycle")+")")
   +' &middot; <a href="/file?path='+encodeURIComponent(d.path)+'">download .wav</a> &middot; <a href="#view=spots&date='+esc(d.date)+"&hhmm="+esc(d.hhmm)+'" class="tospots">all spots of this cycle</a></div>'
   +'<div class="drillgrid"><div><canvas class="dspec" height="200" aria-label="WW0WWV spectrogram"></canvas></div><div><canvas class="dtrack" height="200" aria-label="Doppler track"></canvas><canvas class="dsnr" height="200" aria-label="SNR track"></canvas><canvas class="dlvl" height="200" aria-label="Level track"></canvas>'
   +'<div class="legend"><span><i class="sw" style="background:'+esc(cw)+'"></i>WW0WWV, '+esc(d.track?d.track.win_s:"")+' s windows every 2 s</span><span><i class="sw" style="background:'+esc(cv)+'"></i>WWV, each minute (60 s spectrum; thin: a second carrier)</span></div></div></div>';
@@ -1149,10 +1160,11 @@ async function drill(b,c,card){const el=card.querySelector(".drill");el.hidden=f
  sel[b.band]=c.epoch+60;card._redraw&&card._redraw();
  const xr=[0,120],xt=[0,20,40,60,80,100,120].map(x=>[x,x+" s"]),E=d.epoch;
  const K=uKey(),tp=(d.track?d.track.points:[]).map(p=>[p.t-E,p[K]]),wm=wv.points.filter(p=>p.t>=E-60&&p.t<E+180&&p.ok!==false).map(p=>[p.t-E,p.t-E+60,p[K]]),wm2=wv.points.filter(p=>p.t>=E-60&&p.t<E+180&&p.two&&p.ok!==false).map(p=>[p.t-E,p.t-E+60,p[K+"2"]]);
- let A=frame(el.querySelector(".dtrack"),xr,yrange(tp.map(p=>p[1]).concat(wm.map(p=>p[2]),wm2.map(p=>p[2])),unit==="hz"?0.03:3,false),xt,uLabel(),{xl:"seconds into the cycle"});
- clip(A);series(A,{kind:"step",pts:wm,color:cv,lw:3});series(A,{kind:"step",pts:wm2,color:cv,lw:1});series(A,{kind:"line",pts:tp,color:cw});series(A,{kind:"dot",pts:tp,color:cw,r:2});if(s[K]!=null)series(A,{kind:"hline",y:s[K],color:cw,lw:1});A.g.restore();
- const ts=(d.track?d.track.points:[]).filter(p=>p.snr!=null).map(p=>[p.t-E,p.snr]),wsn=wv.points.filter(p=>p.t>=E-60&&p.t<E+180).map(p=>[p.t-E,p.t-E+60,p.snr]);
- let S=dbScale(ts.map(p=>p[1]).concat(wsn.map(p=>p[2])));A=frame(el.querySelector(".dsnr"),xr,S.yr,xt,"SNR, dB",{yt:S.yt});
+ const whm=wv.points.filter(p=>p.t>=E-60&&p.t<E+180&&p[K+"h"]!=null).map(p=>[p.t-E,p.t-E+60,p[K+"h"]]);
+ let A=frame(el.querySelector(".dtrack"),xr,yrange(tp.map(p=>p[1]).concat(wm.map(p=>p[2]),wm2.map(p=>p[2]),whm.map(p=>p[2])),unit==="hz"?0.03:3,false),xt,uLabel(),{xl:"seconds into the cycle"});
+ clip(A);series(A,{kind:"step",pts:whm,color:css("--hh"),lw:2});series(A,{kind:"step",pts:wm,color:cv,lw:3});series(A,{kind:"step",pts:wm2,color:cv,lw:1});series(A,{kind:"line",pts:tp,color:cw});series(A,{kind:"dot",pts:tp,color:cw,r:2});if(s[K]!=null)series(A,{kind:"hline",y:s[K],color:cw,lw:1});A.g.restore();
+ const ts=(d.track?d.track.points:[]).filter(p=>p.snr!=null).map(p=>[p.t-E,dbhz2500(p.snr)]),wsn=wv.points.filter(p=>p.t>=E-60&&p.t<E+180).map(p=>[p.t-E,p.t-E+60,wv.reliable===false?p.snr:dbhzWwv(p.snr)]);
+ let S=dbScale(ts.map(p=>p[1]).concat(wsn.map(p=>p[2])));A=frame(el.querySelector(".dsnr"),xr,S.yr,xt,"SNR, dB-Hz",{yt:S.yt});
  clip(A);series(A,{kind:"step",pts:wsn,color:cv,lw:3});series(A,{kind:"line",pts:ts,color:cw});A.g.restore();
  const tl=(d.track?d.track.points:[]).filter(p=>p.level_dbm!=null).map(p=>[p.t-E,p.level_dbm]),n25=d.noise_dbm_hz;
  S=dbScale(tl.map(p=>p[1]).concat(n25!=null?[n25]:[]));A=frame(el.querySelector(".dlvl"),xr,S.yr,xt,tl.length?"Signal, dBm (window SNR + noise); grey: noise floor, dBm/Hz":"Signal, dBm: no noise row for this cycle",{yt:S.yt});
@@ -1175,7 +1187,7 @@ function render(){const tb=$("spots");tb.innerHTML="";const rx=$("rx").value,ban
  for(const s of list){const key=s.receiver+" · "+s.band+" m";if(key!==lastKey){const tr=document.createElement("tr");tr.className="band";tr.innerHTML='<td colspan="6">'+esc(key)+"</td>";tb.appendChild(tr);lastKey=key;}
   const m=s.meta||{};const tr=document.createElement("tr");tr.className="spot";tr.tabIndex=0;
   const fine=s.rf_hz-(Number(m.ref_hz)||0)+(m.fine_hz!=null?Number(m.fine_hz):(Number(m.ref_hz)||0));  // RF: the file name's (dial + ref) moved to the fine frequency
-  tr.innerHTML="<td>"+esc(s.call)+'</td><td class="muted">'+esc(m.message)+'</td><td class="num">'+esc(m.snr)+'</td><td class="num">'+num(fine,3)+'</td><td class="num">'+num(m.w50_hz,3)+"</td><td>"+esc(s.mode)+"</td>";
+  tr.innerHTML="<td>"+esc(s.call)+'</td><td class="muted">'+esc(m.message)+'</td><td class="num">'+esc(num(dbhz2500(m.snr),0))+'</td><td class="num">'+num(fine,3)+'</td><td class="num">'+num(m.w50_hz,3)+"</td><td>"+esc(s.mode)+"</td>";
   tr.onclick=()=>pick(s,tr);tr.onkeydown=e=>{if(e.key==="Enter")pick(s,tr);};tb.appendChild(tr);}
  $("count").textContent=list.length+" spot"+(list.length===1?"":"s")+" in this cycle";}
 function parseWav(buf){const v=new DataView(buf);let i=12,rate=15,meta={},iq=null;
@@ -1213,12 +1225,12 @@ async function pick(s,tr){document.querySelectorAll("tr.on").forEach(r=>{if(!$("
  $("info").textContent="Loading "+s.call+" ...";const buf=await (await fetch("/file?path="+encodeURIComponent(s.path))).arrayBuffer();const c=parseWav(buf);
  c.ref=s.rf_hz;const t=track(c);
  const label=s.call+" "+s.band+" m "+s.receiver;const mean=s.rf_hz+t.whole;  // the file name's RF is the carrier's reference
- const entry={label,color:COLORS[overlay.length%COLORS.length],pts:t.pts.map(p=>({t:p.t,hz:(p.f-t.whole)*1000,ppb:(p.f-t.whole)/mean*1e9,snr:p.snr}))};
+ const entry={label,color:COLORS[overlay.length%COLORS.length],pts:t.pts.map(p=>({t:p.t,hz:(p.f-t.whole)*1000,ppb:(p.f-t.whole)/mean*1e9,snr:dbhz2500(p.snr)}))};
  overlay=$("overlay").checked?overlay.concat([entry]):[entry];
- const m=c.meta||{};$("info").innerHTML="<b>"+esc(s.call)+"</b> "+esc(m.message)+" &middot; "+esc(s.receiver)+" "+esc(s.band)+" m &middot; "+esc(s.mode)+" &middot; SNR "+(esc(m.snr)||"?")+" dB &middot; spread "+(num(m.w50_hz,3)||"?")+" Hz<br>frequency over the transmission "+num(mean,4)+" Hz &middot; "+esc(t.win)+" s windows &middot; <a href=\"/file?path="+encodeURIComponent(s.path)+"\">download .wav</a>";
+ const m=c.meta||{};$("info").innerHTML="<b>"+esc(s.call)+"</b> "+esc(m.message)+" &middot; "+esc(s.receiver)+" "+esc(s.band)+" m &middot; "+esc(s.mode)+" &middot; SNR "+(esc(num(dbhz2500(m.snr),0))||"?")+" dB-Hz &middot; spread "+(num(m.w50_hz,3)||"?")+" Hz<br>frequency over the transmission "+num(mean,4)+" Hz &middot; "+esc(t.win)+" s windows &middot; <a href=\"/file?path="+encodeURIComponent(s.path)+"\">download .wav</a>";
  drawSpec(c,$("spec"));
  if($("overlay").checked)plotLines($("dop"),overlay,"Doppler, ppb from each spot's mean","ppb");else plotLines($("dop"),overlay,"mHz from the transmission's mean","hz");
- plotLines($("snr"),overlay,"SNR, dB in 2500 Hz","snr");
+ plotLines($("snr"),overlay,"SNR, dB-Hz","snr");
  $("legend").innerHTML=overlay.map(o=>'<span><i class="sw" style="background:'+esc(o.color)+'"></i>'+esc(o.label)+"</span>").join("");}
 
 // ---- views, dates ----
