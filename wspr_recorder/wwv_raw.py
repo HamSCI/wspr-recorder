@@ -20,6 +20,16 @@ The method is the KPH session's (wwvcar.py, 2026-11-25), which found WWV
   * per UTC minute, 6000 samples, Hann window, 65536-point FFT;
   * the peak within +-1.5 Hz of the carrier, refined by a parabola through
     the log power of the top three bins;
+  * the minute's frequency (``hz``): the centroid of the carrier's hump,
+    the power above the noise weighting each bin within ``centroid_hz(mhz)``
+    of the peak (0.05 Hz per MHz, 0.25 to 1.5 Hz: Doppler spread grows
+    with frequency) and no more than ``CENTROID_DB`` below it.  The peak
+    alone hops between the lumps of a spread, fading carrier from minute
+    to minute; on 2026-12-12 16-21Z at KPH1 the centroid cut the 90th
+    percentile of the minute-to-minute jump from 131 to 68 mHz on 5 MHz,
+    310 to 135 on 10 MHz and 510 to 115 on 25 MHz (``METHOD``; files
+    measured by the peak alone are measured again while their raw buffer
+    is still there);
   * SNR: that peak over the median power 3-20 Hz from the carrier, dB (per
     1/60 Hz bin, not per 2500 Hz: WWV's numbers are 60-90 dB);
   * a second peak within +-1.5 Hz, at least 0.05 Hz (3 of the minute's
@@ -88,6 +98,10 @@ EDGE_FRACTION = 0.9         # a peak beyond 90 % of the search window: "edge"
 TWO_CARRIER_DB = 10.0       # a second peak no more than this below the first
 TWO_CARRIER_SEP_HZ = 0.05   # ... and at least this far from it (3 bins of 1/60 Hz)
 TWO_CARRIER_DIP_DB = 3.0    # ... with a dip of this much between them
+CENTROID_HZ_PER_MHZ = 0.05  # the centroid's half-width: 0.05 Hz per MHz of carrier ...
+CENTROID_HZ_RANGE = (0.25, 1.5)  # ... kept within these
+CENTROID_DB = 20.0          # bins more than this below the peak are left out
+METHOD = "centroid1"        # files measured otherwise are measured again
 GAPS_PCT = 99.0             # a file less complete than this: minutes "gaps"
 CHUNK_SAMPLES = 240 * 4000  # complex64 read at once: 7.7 MB
 SYNC_FILES = 2              # a request measures at most this many files itself
@@ -231,10 +245,19 @@ class _Spec:
 _SPECS: Dict[Tuple[int, float], _Spec] = {}
 
 
-def measure_window(y: np.ndarray, rate: float = OUT_RATE) -> dict:
-    """The carrier in one window of decimated IQ: ``hz`` (peak, refined),
-    ``snr`` (dB over the median noise), and ``hz2``/``snr2`` when a second
-    peak is resolved within the search window (else None)."""
+def centroid_hz(mhz: Optional[float]) -> float:
+    """Half-width of the centroid around the peak for a carrier of ``mhz``."""
+    lo, hi = CENTROID_HZ_RANGE
+    if not _finite(mhz):
+        return lo
+    return float(min(hi, max(lo, CENTROID_HZ_PER_MHZ * mhz)))
+
+
+def measure_window(y: np.ndarray, rate: float = OUT_RATE, mhz: Optional[float] = None) -> dict:
+    """The carrier in one window of decimated IQ: ``hz`` (the centroid of
+    its hump, see the module notes; ``hz_peak`` the refined peak), ``snr``
+    (the peak in dB over the median noise), and ``hz2``/``snr2`` when a
+    second peak is resolved within the search window (else None)."""
     key = (len(y), rate)
     sp = _SPECS.get(key)
     if sp is None:
@@ -245,11 +268,19 @@ def measure_window(y: np.ndarray, rate: float = OUT_RATE) -> dict:
     idx = sp.search
     i = int(idx[np.argmax(P[idx])])
     logp = np.log(P)
-    hz = float(sp.fr[i] + _parabola(logp, i) * sp.df)
+    hz_peak = float(sp.fr[i] + _parabola(logp, i) * sp.df)
     snr = float(10 * np.log10(P[i] / noise)) if noise > 0 else None
     if not _finite(snr):
         snr = None
-    out = {"hz": hz, "snr": snr, "hz2": None, "snr2": None}
+    hz = hz_peak
+    near = idx[(np.abs(sp.fr[idx] - sp.fr[i]) <= centroid_hz(mhz))
+               & (P[idx] >= P[i] * 10 ** (-CENTROID_DB / 10))]
+    w = np.clip(P[near] - noise, 0.0, None)
+    if w.sum() > 0:
+        c = float((sp.fr[near] * w).sum() / w.sum())
+        if _finite(c):
+            hz = c
+    out = {"hz": hz, "hz_peak": hz_peak, "snr": snr, "hz2": None, "snr2": None}
     # a second, resolved peak: a local maximum away from the first, strong
     # enough, with a real dip between them
     lo, hi = idx[0], idx[-1]
@@ -282,14 +313,14 @@ def quality(m: dict, gaps: bool) -> str:
 
 
 def measure_decimated(y: np.ndarray, rate: float, t0: float, offset_hz: float = 0.0,
-                      gaps: bool = False) -> List[dict]:
+                      gaps: bool = False, mhz: Optional[float] = None) -> List[dict]:
     """One row per whole minute of ``y`` (decimated IQ starting at epoch
     ``t0``): ``t``, ``hz`` (from nominal: the peak plus ``offset_hz``),
     ``snr``, ``q``, ``hz2``, ``snr2``."""
     n = int(round(60 * rate))
     rows = []
     for m in range(len(y) // n):
-        r = measure_window(y[m * n:(m + 1) * n], rate)
+        r = measure_window(y[m * n:(m + 1) * n], rate, mhz)
         if not _finite(r["hz"]):
             continue                                   # never written
         q = quality(r, gaps)
@@ -402,7 +433,7 @@ def measure_file(bin_path: str, meta: dict, mhz: float, zstd: str = "zstd") -> d
             raise TransientError(msg)
         if len(y) < int(60 * OUT_RATE):
             raise CorruptFile(f"short payload: {len(y) * factor} samples, not one minute")
-        rows = measure_decimated(y, OUT_RATE, t0, nominal_offset_hz(meta, mhz), gaps)
+        rows = measure_decimated(y, OUT_RATE, t0, nominal_offset_hz(meta, mhz), gaps, mhz)
         c1 = resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu = (time.thread_time() - tt0) + (c1.ru_utime - c0.ru_utime) + (c1.ru_stime - c0.ru_stime)
     return {"rows": rows, "cpu_s": cpu}
@@ -416,6 +447,7 @@ CREATE TABLE IF NOT EXISTS files (
     channel TEXT NOT NULL, epoch INTEGER NOT NULL, size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL, completeness REAL, n_minutes INTEGER NOT NULL,
     error TEXT, cpu_s REAL, measured_at REAL NOT NULL, retry_after REAL,
+    method TEXT,
     PRIMARY KEY (channel, epoch));
 CREATE TABLE IF NOT EXISTS minutes (
     channel TEXT NOT NULL, t INTEGER NOT NULL, hz REAL NOT NULL, snr REAL,
@@ -470,6 +502,12 @@ class CarrierStore:
                 con.executescript("DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS minutes;")
                 con.executescript(_DDL)
                 con.execute("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", (str(SCHEMA),))
+            # Caches from before METHOD: files measured by the peak alone
+            # (method NULL) are measured again while their raw buffer lasts;
+            # older days keep their peak minutes.
+            cols = [r[1] for r in con.execute("PRAGMA table_info(files)")]
+            if "method" not in cols:
+                con.execute("ALTER TABLE files ADD COLUMN method TEXT")
             # Files refused before complex-f16 was readable get measured now.
             con.execute("DELETE FROM files WHERE error LIKE '%unsupported sample format%'")
             con.commit()
@@ -486,9 +524,9 @@ class CarrierStore:
             for k in range(0, len(ep), 500):
                 part = ep[k:k + 500]
                 q = (f"SELECT epoch, size, mtime_ns FROM files WHERE channel=? "
-                     f"AND (retry_after IS NULL OR retry_after > ?) "
+                     f"AND (retry_after IS NULL OR retry_after > ?) AND method IS ? "
                      f"AND epoch IN ({','.join('?' * len(part))})")
-                for e, sz, m in con.execute(q, (channel, now, *part)):
+                for e, sz, m in con.execute(q, (channel, now, METHOD, *part)):
                     out[int(e)] = (int(sz), int(m))
         return out
 
@@ -501,9 +539,9 @@ class CarrierStore:
                 "INSERT OR REPLACE INTO minutes VALUES (?,?,?,?,?,?,?,?)",
                 [(channel, r["t"], r["hz"], r["snr"], r["q"], r["hz2"], r["snr2"], epoch)
                  for r in rows if _finite(r.get("hz"))])
-            con.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?)",
+            con.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (channel, epoch, size, mtime_ns, completeness, len(rows), error,
-                         cpu_s, _now(), retry_after))
+                         cpu_s, _now(), retry_after, METHOD))
             con.commit()
 
     def minutes(self, channel: str, t0: float, t1: float) -> List[tuple]:

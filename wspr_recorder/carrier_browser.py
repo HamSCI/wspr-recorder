@@ -1002,8 +1002,8 @@ canvas{width:100%;display:block;margin-top:8px}canvas.click{cursor:crosshair}.le
 <p class="muted" style="margin:0">WW0WWV's carrier (the WWV-site WSPR beacon, its modulation removed) against WWV's own carrier on the nearest frequency.
 Doppler is in parts per billion of each nominal frequency, so the two compare directly: on a shared path they should move together.
 <span style="color:var(--a2)">&#9632;</span> WW0WWV, one point per WSPR cycle (its whole transmission);
-<span style="color:var(--acc)">&#9473;</span> WWV, one value per minute: its carrier's peak in that minute's spectrum, measured on hf-timestd's raw IQ (faint dots: too weak or at the edge, not used; small rings: a second carrier). Click a WW0WWV point for that cycle.
-On 2.5, 5, 10 and 15 MHz WWVH shares the frequency (<b>WWV+WWVH</b>): the stronger of the two is what is measured, and a single peak may be both blended.
+<span style="color:var(--acc)">&#9473;</span> WWV, one value per minute: the centre of its carrier's hump in that minute's spectrum (power-weighted, within 0.05 Hz per MHz of the peak), measured on hf-timestd's raw IQ (faint dots: too weak or at the edge, not used; small rings: a second carrier). Click a WW0WWV point for that cycle.
+On 2.5, 5, 10 and 15 MHz WWVH shares the frequency (<b>WWV+WWVH</b>): when both fall within the hump's width the value is their power-weighted mean (a ring marks a second resolved peak).
 <b>ppb</b> is the comparison; <b>Hz</b> shows each signal's own offset from its nominal, as other charts do, but Hz at different carrier frequencies do not compare directly.
 Signal levels are dBm at the antenna feed: wsprd's SNR plus the station's calibrated noise floor (wspr-recorder's noise rows, the same calibration as its wsprdaemon noise graphs).
 <b>fixed</b> scale: Doppler &plusmn;1 Hz (in ppb: &plusmn;1 Hz at the WW0WWV band), SNR and dBm over 100 dB with a line every 10 dB; points beyond the scale sit on its edge. <b>auto</b> fits each chart to its data.

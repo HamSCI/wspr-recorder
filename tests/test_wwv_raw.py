@@ -92,7 +92,10 @@ def test_two_carriers_on_a_shared_channel(tmp_path):
     assert s["blend"] == "WWV+WWVH" and s["channel"] == "SHARED_10000"
     (p,) = s["points"]
     assert p["two"] is True
-    assert abs(p["hz"] - 0.10) < 0.005 and abs(p["hz2"] - (-0.30)) < 0.005
+    assert abs(p["hz2"] - (-0.30)) < 0.005
+    # within the centroid's half-width (0.5 Hz at 10 MHz) the two are
+    # averaged by power above the noise, 4:1: (0.10*4 - 0.30) / 5
+    assert abs(p["hz"] - 0.02) < 0.01
     assert p["snr"] - p["snr2"] == pytest.approx(6.0, abs=1.0)
     assert p["ppb2"] == pytest.approx(-30.0, abs=0.5)
 
@@ -606,10 +609,60 @@ def test_files_refused_for_format_before_f16_support_are_retried(tmp_path):
     cache = tmp_path / "cache"
     st = R.CarrierStore(str(cache))
     with st._use(write=True) as con:
-        con.execute("INSERT INTO files VALUES ('WWV_20000', ?, 1, 1, 100, 0, ?, 0, 0, NULL)",
-                    (T0, "corrupt: malformed sidecar: unsupported sample format complex-f16/little"))
-        con.execute("INSERT INTO files VALUES ('WWV_20000', ?, 1, 1, 100, 0, ?, 0, 0, NULL)",
-                    (T0 + 600, "corrupt: zstd: unsupported format"))
+        con.execute("INSERT INTO files VALUES ('WWV_20000', ?, 1, 1, 100, 0, ?, 0, 0, NULL, ?)",
+                    (T0, "corrupt: malformed sidecar: unsupported sample format complex-f16/little", R.METHOD))
+        con.execute("INSERT INTO files VALUES ('WWV_20000', ?, 1, 1, 100, 0, ?, 0, 0, NULL, ?)",
+                    (T0 + 600, "corrupt: zstd: unsupported format", R.METHOD))
         con.commit()
     st2 = R.CarrierStore(str(cache))
     assert set(st2.known("WWV_20000", [T0, T0 + 600])) == {T0 + 600}
+
+
+def test_centroid_steadies_a_lumpy_carrier():
+    """Two lumps of a spread carrier, 0.12 Hz apart, trading places: the
+    peak jumps between them, the centroid stays between them."""
+    a = R.measure_window(_tone(0.10) + 0.9 * _tone(0.22, seed=1), 100.0, 10.0)
+    b = R.measure_window(0.9 * _tone(0.10) + _tone(0.22, seed=2), 100.0, 10.0)
+    assert abs(a["hz_peak"] - b["hz_peak"]) > 0.1
+    assert abs(a["hz"] - b["hz"]) < 0.02
+    assert 0.12 < a["hz"] < 0.2 and 0.12 < b["hz"] < 0.2
+    # a lone carrier: the centroid is the peak
+    c = R.measure_window(_tone(0.3), 100.0, 25.0)
+    assert abs(c["hz"] - 0.3) < 0.002 and abs(c["hz"] - c["hz_peak"]) < 0.002
+    # a far lump beyond the half-width (0.25 Hz at 2.5 MHz) is left out
+    d = R.measure_window(_tone(0.0) + 0.9 * _tone(0.8, seed=3), 100.0, 2.5)
+    assert abs(d["hz"]) < 0.01
+
+
+def test_centroid_half_width_scales_with_frequency():
+    assert R.centroid_hz(2.5) == 0.25 and R.centroid_hz(10.0) == 0.5
+    assert R.centroid_hz(25.0) == 1.25 and R.centroid_hz(100.0) == 1.5
+    assert R.centroid_hz(None) == 0.25
+
+
+def test_cache_from_peak_era_remeasures_only_files_still_on_disk(tmp_path):
+    """An old cache (no method column): its files are not 'known' any more,
+    so the ones still in the raw buffer are measured again; their minutes
+    stay until then (a day whose raw buffer is gone keeps them)."""
+    import sqlite3 as _sq
+    cache = tmp_path / "cache"; cache.mkdir()
+    con = _sq.connect(str(cache / R.CACHE_FILE))
+    con.executescript("""
+CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE files (channel TEXT NOT NULL, epoch INTEGER NOT NULL, size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL, completeness REAL, n_minutes INTEGER NOT NULL,
+    error TEXT, cpu_s REAL, measured_at REAL NOT NULL, retry_after REAL,
+    PRIMARY KEY (channel, epoch));
+CREATE TABLE minutes (channel TEXT NOT NULL, t INTEGER NOT NULL, hz REAL NOT NULL, snr REAL,
+    q TEXT NOT NULL, hz2 REAL, snr2 REAL, file_epoch INTEGER NOT NULL,
+    PRIMARY KEY (channel, t));""")
+    con.execute("INSERT INTO meta VALUES ('schema', ?)", (str(R.SCHEMA),))
+    con.execute("INSERT INTO files VALUES ('WWV_20000', ?, 1, 2, 100, 1, NULL, 0, 0, NULL)", (T0,))
+    con.execute("INSERT INTO minutes VALUES ('WWV_20000', ?, 0.1, 50, 'ok', NULL, NULL, ?)",
+                (T0, T0))
+    con.commit(); con.close()
+    st = R.CarrierStore(str(cache))
+    assert st.known("WWV_20000", [T0]) == {}
+    assert len(st.minutes("WWV_20000", T0, T0 + 60)) == 1
+    st.put("WWV_20000", T0, 1, 2, 100, [], None, 0.0)
+    assert st.known("WWV_20000", [T0]) == {T0: (1, 2)}
