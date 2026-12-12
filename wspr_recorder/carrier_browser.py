@@ -977,7 +977,9 @@ button{cursor:pointer}button[aria-pressed=true]{background:var(--sel);border-col
 #spotsView main{display:grid;grid-template-columns:minmax(320px,1fr) minmax(360px,1.4fr);gap:16px;padding:16px}
 @media (max-width:900px){#spotsView main{grid-template-columns:1fr}}
 #compareView{padding:16px;display:grid;gap:16px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;min-width:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;min-width:0;position:relative}
+.zsel{position:absolute;background:rgba(31,111,181,.18);border-left:1px solid var(--acc);border-right:1px solid var(--acc);pointer-events:none}
+canvas.zoomable{cursor:crosshair;touch-action:pan-y}
 .bar{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:12px 16px 0}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
 th{font-size:12px;color:var(--muted);font-weight:600}tr.spot{cursor:pointer}tr.spot:hover{background:var(--sel)}tr.on{background:var(--sel)}
@@ -996,6 +998,7 @@ canvas{width:100%;display:block;margin-top:8px}canvas.click{cursor:crosshair}.le
 <span id="rxwrap"><label for="crx">Receiver</label><select id="crx"></select></span>
 <span id="unitwrap"><label>Doppler in</label><span class="views" role="group" aria-label="Doppler unit"><button id="uPpb" aria-pressed="true" title="parts per billion of each nominal: the comparison">ppb</button><button id="uHz" aria-pressed="false" title="each signal's offset in Hz from its own nominal">Hz</button></span></span>
 <span id="scalewrap"><label>Scale</label><span class="views" role="group" aria-label="Chart scale"><button id="sFixed" aria-pressed="true" title="Doppler &plusmn;1 Hz; levels 100 dB in 10 dB steps">fixed</button><button id="sAuto" aria-pressed="false" title="fit each chart to its data">auto</button></span></span>
+<button id="zreset" hidden title="Back to the whole day (also: double-click a chart, or Esc)">Full day</button>
 <span id="status" class="muted"></span>
 </header>
 <section id="compareView" aria-label="WW0WWV against WWV">
@@ -1010,6 +1013,7 @@ Where WWVH's tone is too weak to count, any WWVH left in the carrier within the 
 <b>ppb</b> is the comparison; <b>Hz</b> shows each signal's own offset from its nominal, as other charts do, but Hz at different carrier frequencies do not compare directly.
 SNR is the carrier over the noise density, dB-Hz (C/N0): WW0WWV's is wsprd's SNR + 34 dB (wsprd measures against the noise in 2500 Hz); WWV's is its carrier's peak 1/60 Hz bin over the median bin, &minus;17.6 dB for that bin's noise bandwidth.
 Signal levels are dBm at the antenna feed: SNR plus the station's calibrated noise floor (wspr-recorder's noise rows, the same calibration as its wsprdaemon noise graphs). The noise floor is plotted as a density, dBm/Hz; the signal is WW0WWV's carrier power, dBm. Signal dBm minus noise dBm/Hz is the SNR chart's dB-Hz.
+Drag across any chart to zoom every band to that time; <b>Full day</b>, a double-click or Esc goes back.
 <b>fixed</b> scale: Doppler &plusmn;1 Hz (in ppb: &plusmn;1 Hz at the WW0WWV band), SNR and dBm over 100 dB with a line every 10 dB; points beyond the scale sit on its edge. <b>auto</b> fits each chart to its data.
 WWV's carrier is searched within &plusmn;1.5 Hz of nominal (dashed lines); a hollow square marks a cycle where WWV may be aliased (WW0WWV outside that window, or WWV near its edge), and no difference is given for it.</p>
 <div id="pairs"></div>
@@ -1037,7 +1041,7 @@ function num(v,d){const x=Number(v);return v==null||v===""||!isFinite(x)?"":x.to
 function sgn(v,d){const s=num(v,d);return s===""?"?":(Number(v)>0?"+":"")+s;}
 function css(n){return getComputedStyle(document.body).getPropertyValue(n).trim();}
 const COLORS=["#1f6fb5","#d9730d","#2a9d55","#b5341f","#7a4fb5","#8a6d1f","#1f8f9a"];
-let spotsData=[], overlay=[], view="compare", cmp=null, sel={}, unit="ppb", scale="fixed";
+let spotsData=[], overlay=[], view="compare", cmp=null, sel={}, unit="ppb", scale="fixed", zoom=null;
 function uKey(){return unit==="hz"?"hz":"ppb";}
 // SNR as carrier over noise density, dB-Hz (C/N0).  wsprd's SNR is over
 // the noise in 2500 Hz: + 10 log 2500.  WWV's is its peak 1/60 Hz bin over
@@ -1106,8 +1110,29 @@ async function loadCompare(){const date=$("date").value;$("status").textContent=
  $("status").textContent=(n?"":"No "+cmp.call+" carriers on "+dayLabel(date)+". ")+(pend?"Measuring WWV: "+pend+" ten-minute files queued; this page reloads itself.":"");
  drawCompare();clearTimeout(window._reload);if(pend)window._reload=setTimeout(()=>{if(view==="compare"&&$("date").value===date)loadCompare();},30000);}
 function bandCycles(b){const rx=rxSel();return b.cycles.filter(c=>!rx||c.receiver===rx);}
+// time-axis ticks for [t0, t1]: UTC on top, PST below, about 6-9 of them
+function timeTicks(xr){const span=xr[1]-xr[0],st=[60,120,300,600,900,1800,3600,7200,10800].find(s=>span/s<=9)||10800,out=[];
+ for(let t=Math.ceil(xr[0]/st)*st;t<=xr[1]+1e-6;t+=st)out.push([t,utc(t),pst(t)]);return out;}
+const ZOOM_MIN_S=600;
+function setZoom(z){if(z){const c=(z[0]+z[1])/2;if(z[1]-z[0]<ZOOM_MIN_S)z=[c-ZOOM_MIN_S/2,c+ZOOM_MIN_S/2];}zoom=z;$("zreset").hidden=!zoom;drawCompare();}
+// drag across a chart: zoom every band to that time range; a click without a
+// drag goes to onClick; double-click: the whole day
+function zoomable(cv,card,onClick){cv.classList.add("zoomable");let x0=null,box=null;
+ const xAt=e=>{const r=cv.getBoundingClientRect();return e.clientX-r.left;};
+ const tAt=x=>{const m=cv._map;return m.xr[0]+(Math.max(m.L,Math.min(m.L+m.w,x))-m.L)/m.w*(m.xr[1]-m.xr[0]);};
+ cv.onpointerdown=e=>{if(e.button!==0)return;x0=xAt(e);cv.setPointerCapture(e.pointerId);};
+ cv.onpointermove=e=>{if(x0==null)return;const x=xAt(e);if(Math.abs(x-x0)<5)return;
+  if(!box){box=document.createElement("div");box.className="zsel";card.appendChild(box);}
+  const m=cv._map,a=Math.max(m.L,Math.min(x0,x)),b=Math.min(m.L+m.w,Math.max(x0,x));
+  box.style.left=(cv.offsetLeft+a)+"px";box.style.width=Math.max(0,b-a)+"px";box.style.top=cv.offsetTop+"px";box.style.height=cv.offsetHeight+"px";};
+ const end=e=>{if(x0==null)return;const x=xAt(e),dragged=Math.abs(x-x0)>=5,a=x0;x0=null;if(box){box.remove();box=null;}
+  if(dragged){const t0=tAt(Math.min(a,x)),t1=tAt(Math.max(a,x));setZoom([t0,t1]);}else if(onClick)onClick(e);};
+ cv.onpointerup=end;cv.onpointercancel=()=>{x0=null;if(box){box.remove();box=null;}};
+ cv.ondblclick=()=>setZoom(null);}
 function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";const day0=Date.UTC(+cmp.date.slice(0,4),+cmp.date.slice(4,6)-1,+cmp.date.slice(6))/1000;
- const xr=[day0,day0+86400],xt=[];for(let h=0;h<=24;h+=3)xt.push([day0+h*3600,pad2(h%24)+":00",pad2((h+16)%24)+":00"]);
+ if(zoom&&(zoom[1]<=day0||zoom[0]>=day0+86400))zoom=null;$("zreset").hidden=!zoom;
+ const xr=zoom?[Math.max(day0,zoom[0]),Math.min(day0+86400,zoom[1])]:[day0,day0+86400],xt=timeTicks(xr);
+ const vis=a=>a.filter(p=>p[0]>=xr[0]&&p[0]<=xr[1]).map(p=>p[1]);
  const cw=css("--a2"),cv=css("--acc");
  for(const b of cmp.bands){const cyc=bandCycles(b),wv=b.wwv||{points:[]};const card=document.createElement("div");card.className="card";card.id="pair"+b.band;
   const diffs=cyc.filter(c=>c.diff_ppb!=null).map(c=>c.diff_ppb),nal=cyc.filter(c=>c.wwv_alias).length,lim=unit==="hz"?b.wwv_limit_hz:b.wwv_limit_ppb,K=uKey(),lv=cmp.levels||{};
@@ -1128,7 +1153,7 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
   card._redraw=()=>{
   const wh=wv.points.filter(p=>p[K+"h"]!=null).map(p=>[p.t+30,p[K+"h"]]),ch=css("--hh");
   const wp=wv.points.filter(p=>p.ok!==false).map(p=>[p.t+30,p[K]]),wbad=wv.points.filter(p=>p.ok===false).map(p=>[p.t+30,p[K]]),w2=wv.points.filter(p=>p.two&&p.ok!==false).map(p=>[p.t+30,p[K+"2"]]),sp=cyc.filter(c=>!c.wwv_alias).map(c=>[c.epoch+60,c[K]]),ap=cyc.filter(c=>c.wwv_alias).map(c=>[c.epoch+60,c[K]]);
-  let S=dopScale(wp.map(p=>p[1]).concat(sp.map(p=>p[1]),ap.map(p=>p[1])),b.nominal_hz,unit==="hz"?0.05:5);
+  let S=dopScale(vis(wp).concat(vis(sp),vis(ap)),b.nominal_hz,unit==="hz"?0.05:5);
   let A=frame(dop,xr,S.yr,xt,uLabel()+(scale==="fixed"?(unit==="hz"?", \u00b11 Hz":", \u00b11 Hz at "+b.band+" m"):"")+" (dashed: WWV's alias limit)",{two:true,yt:S.yt});
   clip(A);if(lim){series(A,{kind:"hline",y:lim,color:css("--muted"),lw:1});series(A,{kind:"hline",y:-lim,color:css("--muted"),lw:1});}
   series(A,{kind:"dot",pts:wbad,color:css("--zero"),r:1});
@@ -1138,17 +1163,18 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
   series(A,{kind:"line",pts:trend(wp,TREND_S,5),color:cv,gap:600,lw:2.5});series(A,{kind:"line",pts:trend(wh,TREND_S,3),color:ch,gap:900,lw:2.5});series(A,{kind:"hollow",pts:ap,color:cw,r:3});
   if(sel[b.band])series(A,{kind:"line",pts:[[sel[b.band],-1e9],[sel[b.band],1e9]],color:css("--muted"),lw:1});A.g.restore();
   const tick=wv.reliable===false,ws=wv.points.filter(p=>p.snr!=null).map(p=>[p.t+30,tick?p.snr:dbhzWwv(p.snr)]),ss=cyc.filter(c=>c.snr_wsprd!=null).map(c=>[c.epoch+60,dbhz2500(c.snr_wsprd)]);
-  S=dbScale(ws.map(p=>p[1]).concat(ss.map(p=>p[1])));
+  S=dbScale(vis(ws).concat(vis(ss)));
   A=frame(sn,xr,S.yr,xt.map(t=>[t[0],"",""]),"SNR, dB-Hz (carrier over noise density): WW0WWV, squares; WWV carrier, line"+(tick?" (WWV: hf-timestd tick SNR, dB, not dB-Hz)":""),{yt:S.yt});
   clip(A);series(A,{kind:"line",pts:ws,color:cv,gap:180,lw:1.5});series(A,{kind:"sq",pts:ss,color:cw,r:3});A.g.restore();
   const ls=cyc.filter(c=>c.level_dbm!=null).map(c=>[c.epoch+60,c.level_dbm]),ns=cyc.filter(c=>c.noise_dbm_hz!=null).map(c=>[c.epoch+60,c.noise_dbm_hz]);
-  S=dbScale(ls.map(p=>p[1]).concat(ns.map(p=>p[1])));
+  S=dbScale(vis(ls).concat(vis(ns)));
   A=frame(card.querySelector(".lvlc"),xr,S.yr,xt.map(t=>[t[0],"",""]),"WW0WWV signal, dBm (squares); noise floor, dBm/Hz (grey)",{yt:S.yt});
   clip(A);series(A,{kind:"line",pts:ns,color:css("--muted"),gap:600,lw:1.5});series(A,{kind:"sq",pts:ls,color:cw,r:3});A.g.restore();};
   card._redraw();
-  dop.onclick=e=>{const m=dop._map,r=dop.getBoundingClientRect(),px=e.clientX-r.left;let best=null,bd=12;
+  zoomable(dop,card,e=>{const m=dop._map,r=dop.getBoundingClientRect(),px=e.clientX-r.left;let best=null,bd=12;
    for(const c of cyc){const x=m.L+(c.epoch+60-m.xr[0])/(m.xr[1]-m.xr[0])*m.w,d=Math.abs(x-px);if(d<bd){bd=d;best=c;}}
-   if(best)drill(b,best,card);};}
+   if(best)drill(b,best,card);});
+  zoomable(sn,card,null);zoomable(card.querySelector(".lvlc"),card,null);}
  const p=hashParams();if(p.get("band")&&p.get("hhmm")){const b=cmp.bands.find(x=>x.band===p.get("band"));const c=b&&bandCycles(b).find(x=>x.hhmm===p.get("hhmm"));if(c)drill(b,c,$("pair"+b.band));}}
 async function drill(b,c,card){const el=card.querySelector(".drill");el.hidden=false;el.innerHTML='<div class="dinfo muted">Loading '+esc(hhmm(c.hhmm))+" ...</div>";
  setHash({date:cmp.date,band:b.band,hhmm:c.hhmm});
@@ -1248,9 +1274,9 @@ async function pick(s,tr){document.querySelectorAll("tr.on").forEach(r=>{if(!$("
 // ---- views, dates ----
 function showView(v,want){view=v;$("compareView").hidden=v!=="compare";$("spotsView").hidden=v!=="spots";
  $("vCompare").setAttribute("aria-pressed",v==="compare");$("vSpots").setAttribute("aria-pressed",v==="spots");
- $("rxwrap").hidden=v!=="compare"||!cmp||cmp.receivers.length<2;$("unitwrap").hidden=v!=="compare";$("scalewrap").hidden=v!=="compare";$("status").textContent="";
+ $("rxwrap").hidden=v!=="compare"||!cmp||cmp.receivers.length<2;$("unitwrap").hidden=v!=="compare";$("scalewrap").hidden=v!=="compare";$("zreset").hidden=v!=="compare"||!zoom;$("status").textContent="";
  if(v==="compare"){setHash({date:$("date").value});loadCompare();}else{setHash({view:"spots",date:$("date").value,hhmm:want});loadCycles(want).catch(e=>{$("count").textContent=String(e);});}}
-function onDate(){showView(view);}
+function onDate(){zoom=null;showView(view);}
 async function init(){const p=hashParams();let d=[];try{d=await j("/api/dates");}catch(e){$("status").textContent=String(e);}
  const today=todayUTC();if(!d.includes(today))d.unshift(today);d.sort().reverse();$("date").innerHTML="";d.forEach(x=>opt($("date"),x,dayLabel(x)));
  $("date").value=(p.get("date")&&d.includes(p.get("date")))?p.get("date"):today;
@@ -1260,6 +1286,8 @@ try{const u=localStorage.getItem("cbUnit");if(u==="hz"||u==="ppb"){unit=u;$("uPp
 function setScale(v){scale=v;$("sFixed").setAttribute("aria-pressed",v==="fixed");$("sAuto").setAttribute("aria-pressed",v==="auto");try{localStorage.setItem("cbScale",v);}catch(e){}drawCompare();}
 try{const v=localStorage.getItem("cbScale");if(v==="fixed"||v==="auto"){scale=v;$("sFixed").setAttribute("aria-pressed",v==="fixed");$("sAuto").setAttribute("aria-pressed",v==="auto");}}catch(e){}
 $("sFixed").onclick=()=>setScale("fixed");$("sAuto").onclick=()=>setScale("auto");
+$("zreset").onclick=()=>setZoom(null);
+document.addEventListener("keydown",e=>{if(e.key==="Escape"&&zoom)setZoom(null);});
 $("uPpb").onclick=()=>setUnit("ppb");$("uHz").onclick=()=>setUnit("hz");
 $("vCompare").onclick=()=>showView("compare");$("vSpots").onclick=()=>showView("spots");
 $("date").onchange=onDate;$("crx").onchange=drawCompare;
