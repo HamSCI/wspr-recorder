@@ -91,3 +91,15 @@ def test_fixed_scales(tmp_path):
     assert len(o["db"]["yt"]) == 11
     assert o["dbwide"]["yr"] == [-160, 0]
     assert o["auto"]["yr"][0] < -20 and o["auto"]["yr"][1] > -10
+
+
+@needs_node
+def test_trend_is_a_running_median(tmp_path):
+    expr = ("(()=>{const p=[];for(let i=0;i<30;i++)p.push([i*60,i%2?1:0]);p.push([1800,50]);"
+            "p.push([99999,7]);"           # alone: too few neighbours
+            "$('status').textContent=JSON.stringify(trend(p,300,5));})")
+    r = run(tmp_path, {"/api/dates": ["20261115"]}, expr)
+    assert r["errors"] == []
+    t = json.loads(r["status"])
+    assert all(v in (0, 1, 0.5) for _, v in t)          # the outlier at 1800 s is ignored
+    assert t[-1][0] == 1800 and 99999 not in [x for x, _ in t]

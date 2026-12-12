@@ -1004,7 +1004,8 @@ Doppler is in parts per billion of each nominal frequency, so the two compare di
 <span style="color:var(--a2)">&#9632;</span> WW0WWV, one point per WSPR cycle (its whole transmission);
 <span style="color:var(--acc)">&#9473;</span> WWV, one value per minute: the centre of its carrier's hump in that minute's spectrum (power-weighted, within 0.05 Hz per MHz of the peak), measured on hf-timestd's raw IQ (faint dots: too weak or at the edge, not used; small rings: a second carrier). Click a WW0WWV point for that cycle.
 On 2.5, 5, 10 and 15 MHz WWVH (Kauai) shares the frequency (<b>WWV+WWVH</b>). There the two stations are told apart by their audio tones: in most minutes one sends 500 Hz and the other 600 Hz (or 440 Hz), and each tone's sidebands carry its own station's Doppler.
-<span style="color:var(--hh)">&#9679;</span> <b style="color:var(--hh)">WWVH</b> (magenta, drawn on top), from its tone, wherever it is heard (its tone within 15 dB of WWV's; weaker is WWV's own leak). In those minutes WWV's value comes from WWV's tone, not the carrier; a minute with WWVH heard and no WWV tone is the two blended and shows faint, unused. Where WWVH is not heard, WWV is the carrier as before.
+The thick lines are 11-minute running medians (WWV blue, WWVH magenta): the ionosphere's larger motion; the faint dots are the minutes, whose scatter (about 4 ppb on every frequency) is the paths' own minute-to-minute variation.
+<span style="color:var(--hh)">&#9679;</span> <b style="color:var(--hh)">WWVH</b> (magenta), from its tone, wherever it is heard (its tone within 15 dB of WWV's; weaker is WWV's own leak). In those minutes WWV's value comes from WWV's tone, not the carrier; a minute with WWVH heard and no WWV tone is the two blended and shows faint, unused. Where WWVH is not heard, WWV is the carrier as before.
 Where WWVH's tone is too weak to count, any WWVH left in the carrier within the hump's width is averaged in by power (a ring marks a second resolved peak).
 <b>ppb</b> is the comparison; <b>Hz</b> shows each signal's own offset from its nominal, as other charts do, but Hz at different carrier frequencies do not compare directly.
 SNR is the carrier over the noise density, dB-Hz (C/N0): WW0WWV's is wsprd's SNR + 34 dB (wsprd measures against the noise in 2500 Hz); WWV's is its carrier's peak 1/60 Hz bin over the median bin, &minus;17.6 dB for that bin's noise bandwidth.
@@ -1079,6 +1080,13 @@ function series(A,s){const g=A.g;g.strokeStyle=g.fillStyle=s.color;g.lineWidth=s
 function pct(a,q){if(!a.length)return null;const s=[...a].sort((x,y)=>x-y),i=(s.length-1)*q,lo=Math.floor(i),hi=Math.ceil(i);return s[lo]+(s[hi]-s[lo])*(i-lo);}
 function yrange(vals,minPad,robust){vals=vals.filter(v=>v!=null&&isFinite(v));if(!vals.length)return [-minPad,minPad];
  let lo=robust?pct(vals,0.02):Math.min(...vals),hi=robust?pct(vals,0.98):Math.max(...vals);const p=Math.max(minPad,0.3*(hi-lo));return [lo-p,hi+p];}
+// running median of [t, v] points (sorted by t) over +-half seconds; a
+// point with fewer than minN neighbours in its window is left out
+function trend(pts,half,minN){pts=pts.filter(p=>p[1]!=null&&isFinite(p[1])).sort((a,b)=>a[0]-b[0]);const out=[];let lo=0,hi=0;
+ for(const p of pts){while(pts[lo][0]<p[0]-half)lo++;while(hi<pts.length&&pts[hi][0]<=p[0]+half)hi++;
+  if(hi-lo<minN)continue;const v=pts.slice(lo,hi).map(q=>q[1]).sort((a,b)=>a-b),m=v.length>>1;out.push([p[0],v.length%2?v[m]:(v[m-1]+v[m])/2]);}
+ return out;}
+const TREND_S=300;   // half-width: an 11-minute running median
 function niceStep(span,n){const r=span/n,p=Math.pow(10,Math.floor(Math.log10(r))),m=r/p;return (m<=1?1:m<=2?2:m<=2.5?2.5:m<=5?5:10)*p;}
 function ticks(yr,step){const t=[];for(let k=Math.ceil(yr[0]/step-1e-9);k*step<=yr[1]+1e-9;k++)t.push(+(k*step).toFixed(9));return t;}
 // Doppler: fixed +/-1 Hz (in ppb, 1 Hz at nominal_hz), else fitted
@@ -1114,7 +1122,7 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
    +(nal?' &middot; <span class="warn">WWV may be aliased in '+esc(nal)+" cycle"+(nal===1?"":"s")+"</span> (hollow squares; no difference given)":"")+"</div>"
    +'<canvas class="click dopc" height="300" aria-label="Doppler over the day"></canvas><canvas class="snrc" height="260" aria-label="SNR over the day"></canvas><canvas class="lvlc" height="260" aria-label="Signal level over the day"></canvas>'
    +'<div class="sub">Level: '+(lv.available?"calibration from "+esc(lv.source)+(lv.reason?" &middot; "+esc(lv.reason):""):'<span class="warn">no WW0WWV level</span>: '+esc(lv.reason))+" &middot; WWV: "+esc(lv.wwv||"")+"</div>"
-   +'<div class="legend"><span><i class="sw" style="background:'+esc(cw)+'"></i>WW0WWV '+esc(b.band)+' m, whole transmission</span><span><i class="sw" style="background:'+esc(cv)+'"></i>WWV '+esc(b.wwv_mhz)+' MHz, per minute</span>'+(wv.points.some(p=>p.hzh!=null)?'<span><i class="sw" style="background:'+esc(css("--hh"))+'"></i>WWVH '+esc(b.wwv_mhz)+' MHz, from its tone ('+esc(wv.points.filter(p=>p.hzh!=null).length)+' minutes)</span>':"")+'</div><div class="drill" hidden></div>';
+   +'<div class="legend"><span><i class="sw" style="background:'+esc(cw)+'"></i>WW0WWV '+esc(b.band)+' m, whole transmission</span><span><i class="sw" style="background:'+esc(cv)+'"></i>WWV '+esc(b.wwv_mhz)+' MHz: dots each minute, thick line 11-minute running median</span>'+(wv.points.some(p=>p.hzh!=null)?'<span><i class="sw" style="background:'+esc(css("--hh"))+'"></i>WWVH '+esc(b.wwv_mhz)+' MHz, from its tone ('+esc(wv.points.filter(p=>p.hzh!=null).length)+' minutes)</span>':"")+'</div><div class="drill" hidden></div>';
   box.appendChild(card);
   const dop=card.querySelector(".dopc"),sn=card.querySelector(".snrc");
   card._redraw=()=>{
@@ -1123,7 +1131,11 @@ function drawCompare(){if(!cmp)return;const box=$("pairs");box.innerHTML="";cons
   let S=dopScale(wp.map(p=>p[1]).concat(sp.map(p=>p[1]),ap.map(p=>p[1])),b.nominal_hz,unit==="hz"?0.05:5);
   let A=frame(dop,xr,S.yr,xt,uLabel()+(scale==="fixed"?(unit==="hz"?", \u00b11 Hz":", \u00b11 Hz at "+b.band+" m"):"")+" (dashed: WWV's alias limit)",{two:true,yt:S.yt});
   clip(A);if(lim){series(A,{kind:"hline",y:lim,color:css("--muted"),lw:1});series(A,{kind:"hline",y:-lim,color:css("--muted"),lw:1});}
-  series(A,{kind:"dot",pts:wbad,color:css("--zero"),r:1});series(A,{kind:"line",pts:wp,color:cv,gap:180,lw:1.2});series(A,{kind:"dot",pts:wp,color:cv,r:1.2});series(A,{kind:"ring",pts:w2,color:cv,r:2.5});series(A,{kind:"sq",pts:sp,color:cw,r:3});series(A,{kind:"line",pts:wh,color:ch,gap:180,lw:2});series(A,{kind:"dot",pts:wh,color:ch,r:3});series(A,{kind:"hollow",pts:ap,color:cw,r:3});
+  series(A,{kind:"dot",pts:wbad,color:css("--zero"),r:1});
+  A.g.globalAlpha=0.45;series(A,{kind:"line",pts:wp,color:cv,gap:180,lw:1});series(A,{kind:"dot",pts:wp,color:cv,r:1.2});series(A,{kind:"ring",pts:w2,color:cv,r:2.5});A.g.globalAlpha=1;
+  series(A,{kind:"sq",pts:sp,color:cw,r:3});
+  A.g.globalAlpha=0.6;series(A,{kind:"dot",pts:wh,color:ch,r:2.5});A.g.globalAlpha=1;
+  series(A,{kind:"line",pts:trend(wp,TREND_S,5),color:cv,gap:600,lw:2.5});series(A,{kind:"line",pts:trend(wh,TREND_S,3),color:ch,gap:900,lw:2.5});series(A,{kind:"hollow",pts:ap,color:cw,r:3});
   if(sel[b.band])series(A,{kind:"line",pts:[[sel[b.band],-1e9],[sel[b.band],1e9]],color:css("--muted"),lw:1});A.g.restore();
   const tick=wv.reliable===false,ws=wv.points.filter(p=>p.snr!=null).map(p=>[p.t+30,tick?p.snr:dbhzWwv(p.snr)]),ss=cyc.filter(c=>c.snr_wsprd!=null).map(c=>[c.epoch+60,dbhz2500(c.snr_wsprd)]);
   S=dbScale(ws.map(p=>p[1]).concat(ss.map(p=>p[1])));
