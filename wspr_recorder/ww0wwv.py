@@ -83,6 +83,17 @@ BAND_PAIRS: List[Tuple[str, float]] = [
 ]
 WWV_FOR_BAND: Dict[str, float] = dict(BAND_PAIRS)
 
+# The pairs the carrier page charts: only those whose two frequencies are
+# close, so frequency-dependent propagation does not swamp the comparison
+# (30 m / 10 MHz first, the closest).  80, 40, 12 and 10 m are still
+# recorded and measured, just not charted (Rob, 2026-12-13, after G3ZIL's
+# review: compare like with like).
+CHART_PAIRS: List[Tuple[str, float]] = [
+    ("30", 10.0),
+    ("20", 15.0),
+    ("15", 20.0),
+]
+
 WIN_S, WEAK_WIN_S, STEP_S, WEAK_SNR_DB = 10.0, 30.0, 2.0, -15.0
 
 # WWV's carrier is searched within +-1.5 Hz of nominal (wwv_raw.SEARCH_HZ);

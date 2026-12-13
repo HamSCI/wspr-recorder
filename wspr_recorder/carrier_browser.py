@@ -9,8 +9,8 @@ DIR is the archive: YYYYMMDD/RECEIVER/BAND/HHMM_MODE_CALL_RFHZ.wav, each a
 its LIST/INFO/ICMT chunk (ubersdr's carrier_iq.h).
 
 Main page (the beta's purpose): WW0WWV against WWV.  For a UTC day, one
-chart per band pair (80 m / WWV 2.5 MHz, 40 m / 5, 30 m / WWV 10 MHz, 20 m / 15, 15 m / 20, 12 m and
-10 m / 25): WW0WWV's Doppler in ppb of its nominal frequency and its SNR,
+chart per close band pair (30 m / WWV 10 MHz, 20 m / 15, 15 m / 20;
+ww0wwv.CHART_PAIRS): WW0WWV's Doppler in ppb of its nominal frequency and its SNR,
 one point per WSPR cycle, against WWV's carrier Doppler measured on
 hf-timestd's raw IQ buffers (one a minute; wwv_raw.py).  Clicking a cycle
 opens its carrier's spectrogram and Doppler track beside WWV's for the
@@ -544,7 +544,7 @@ def compare(root: str, date: str, wwv: W.WwvSource, cache: CarrierCache,
             "snr_wsprd": s.get("snr_wsprd"), "snr_carrier": round(s["snr_db"], 2),
             "w50_hz": s.get("w50_hz"), "message": s.get("message")})
     out["receivers"] = sorted(rx_count, key=lambda r: (-rx_count[r], r))
-    for band, mhz in W.BAND_PAIRS:
+    for band, mhz in W.CHART_PAIRS:
         series = wwv.series(mhz, day0, day0 + 86400 + 120)
         cyc = sorted(by_band[band], key=lambda c: (c["epoch"], c["receiver"]))
         lim_hz = _limit_hz(series)

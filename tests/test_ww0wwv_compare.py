@@ -191,16 +191,16 @@ def test_compare_without_wwv(archive):
     finally:
         srv.shutdown(); srv.server_close()
     assert d["call"] == "WW0WWV" and d["receivers"] == ["KPH1"]
-    assert [(b["band"], b["wwv_mhz"]) for b in d["bands"]] == W.BAND_PAIRS
+    assert [(b["band"], b["wwv_mhz"]) for b in d["bands"]] == W.CHART_PAIRS
     by = {b["band"]: b for b in d["bands"]}
-    for band in FILES:
+    for band in (b for b in FILES if b in by):
         (c,) = by[band]["cycles"]
         assert c["hhmm"] == "2056" and c["epoch"] == EPOCH_2056
         assert c["ppb"] == pytest.approx(REF_PPB[band], abs=0.1)
         assert c["snr_wsprd"] is not None and c["wwv_ppb"] is None
         assert by[band]["wwv"]["available"] is False
         assert by[band]["wwv"]["reason"]
-    assert by["15"]["cycles"] == [] and by["10"]["cycles"] == []
+    assert by["15"]["cycles"] == [] and "12" not in by and "80" not in by
 
 
 def test_compare_and_cycle_with_wwv(archive, tmp_path):
