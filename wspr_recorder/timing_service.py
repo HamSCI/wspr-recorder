@@ -473,14 +473,33 @@ class TimingService:
         authority_offset_ms: Optional[float] = None
 
         if snap is not None and snap.offset_usable:
-            t = snap.t_level_active or 'T?'
+            if getattr(snap, 'coasting', False):
+                # An A0 coast (hamsci-dsp 0.19.0): the station lost its last
+                # time source and hf-timestd holds the offset it had.  No
+                # tier names it, so the labels say "coast", and the tier
+                # stays D.
+                t = 'COAST'
+                label = 'coast'
+                quality_tier = TimingQuality.D
+                # uncertainty_ms holds a bound-like value: most of its
+                # writers give one (chrony's root distance below), and
+                # TimingQuality's thresholds read it as one.  So a coast
+                # writes its expanded U (k = 2), not U / 2.  The rigorous
+                # value, with its k, lives in the timing_authority block's
+                # standard fields (time_uncertainty_ns, time_coverage_factor).
+                u_ns = (getattr(snap, 'standard', None) or {}).get('time_uncertainty_ns')
+                if u_ns is not None:
+                    uncertainty_ms = u_ns / 1_000_000
+            else:
+                t = snap.t_level_active or 'T?'
+                label = t
+                quality_tier = _TIER_FOR_T_LEVEL.get(t, TimingQuality.D)
+                if snap.sigma_ns is not None:
+                    uncertainty_ms = snap.sigma_ns / 1_000_000
             timing_source = f'HF_TIMESTD_{t}'
-            quality_tier = _TIER_FOR_T_LEVEL.get(t, TimingQuality.D)
-            if snap.sigma_ns is not None:
-                uncertainty_ms = snap.sigma_ns / 1_000_000
             authority_offset_ms = snap.offset_seconds * 1000.0
             system_clock_offset_ms = authority_offset_ms
-            system_clock_source = f'hf-timestd_authority_{t}'
+            system_clock_source = f'hf-timestd_authority_{label}'
 
         # Check hf-timestd (legacy fusion-API fallback — only when the
         # authority snapshot did not supply an offset above).
