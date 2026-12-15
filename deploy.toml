@@ -206,3 +206,31 @@ dedup_order_by_desc = "snr_db"
 type = "wsprnet"
 api_base_url = "https://wsprnet.org/api/upload/v1"
 version = "4.0"
+
+# ---------------------------------------------------------------------------
+# Identity keys (CLIENT-CONTRACT §14.7).  `smd config reconcile` keeps these
+# keys in step with the station identity (site-profile.toml and
+# coordination.toml) after a move or a wizard re-run.  Keep this block the
+# same as sigmond's FALLBACK table in lib/sigmond/client_identity.py.
+# ---------------------------------------------------------------------------
+
+[[contract.identity]]
+file    = "/etc/wspr-recorder/config.toml"
+restart = ["wspr-recorder@*.service"]
+[contract.identity.keys]
+"radiod.status" = "radiod_status"
+
+[[contract.identity]]
+file    = "/etc/wspr-recorder/{instance}.toml"
+scope   = "instance"
+restart = ["wspr-recorder@{instance}.service"]
+[contract.identity.keys]
+"radiod.status" = "radiod_status"
+
+[[contract.identity]]
+file    = "/etc/wspr-recorder/env/{instance}.env"
+scope   = "instance"
+format  = "env"
+restart = ["wspr-recorder@{instance}.service"]
+[contract.identity.keys]
+"WD_RECEIVER_CALL" = "reporter_id"
