@@ -234,3 +234,5 @@ format  = "env"
 restart = ["wspr-recorder@{instance}.service"]
 [contract.identity.keys]
 "WD_RECEIVER_CALL" = "reporter_id"
+# Rewritten only where an instance env already sets it; never added.
+"WD_RECEIVER_GRID" = "grid"
