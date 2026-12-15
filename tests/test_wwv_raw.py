@@ -312,7 +312,7 @@ def test_api_compare_and_cycle_with_raw_wwv(archive, tmp_path):  # noqa: F811
     assert cy["wwv_alias"] is False and cy["wwv_unreliable"] is False and cy["wwv_two"] is False
     assert cy["diff_ppb"] == pytest.approx(cy["ppb"] - cy["wwv_ppb"], abs=1e-3)
     assert by["15"]["wwv"]["available"] and by["15"]["wwv"]["points"][0]["hz"] == pytest.approx(0.05, abs=0.005)
-    assert not by["12"]["wwv"]["available"]           # no WWV_25000 buffer
+    assert "12" not in by                             # charted pairs only (c29690f)
     # the drill-down: WWV's two one-minute points over the cycle
     assert c["wwv_blend"] == "WWV+WWVH" and c["wwv_limit_hz"] == 1.5
     assert [p["t"] for p in c["wwv"]["points"]] == [EPOCH_2056, EPOCH_2056 + 60]
@@ -481,7 +481,11 @@ def test_transient_errors_expire_corrupt_ones_stay(tmp_path, monkeypatch):
         calls.append(1)
         raise OSError(13, "Permission denied")
     monkeypatch.setattr(R, "measure_file", flaky)
-    w = src(tmp_path)
+    # T0 is a fixed date and _now jumps ~11.6 days below: with the default
+    # keep_days (30) the cache prune would drop T0's rows once the real
+    # clock passes 2026-12-14, and the file would be measured again.
+    # Pruning is not under test here.
+    w = src(tmp_path, keep_days=36500)
     w.series(20.0, T0, T0 + 600)
     w.series(20.0, T0, T0 + 600)
     assert len(calls) == 1                           # not hammered

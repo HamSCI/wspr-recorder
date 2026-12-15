@@ -153,13 +153,24 @@ class TimingAuthorityAppliedFromRuntimeState(unittest.TestCase):
     beside status.json; inventory (another process) reports it while fresh
     and null otherwise."""
 
-    STATE = Path("/tmp/wspr-recorder-test/timing-authority.json")
+    # A private output_dir per test, not the fixture's shared
+    # /tmp/wspr-recorder-test: on a multi-user box another account's run
+    # owns that directory, the state write fails quietly, and the fresh
+    # case read back None.
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        out = Path(self._tmp.name)
+        self.STATE = out / "timing-authority.json"
+        self.config = out / "test-config.toml"
+        self.config.write_text(TEST_CONFIG.read_text().replace(
+            "/tmp/wspr-recorder-test", str(out)))
 
     def tearDown(self):
-        self.STATE.unlink(missing_ok=True)
+        self._tmp.cleanup()
 
     def _inst(self):
-        proc = _run("inventory", "--json")
+        proc = _run("inventory", "--json", config=self.config)
         return json.loads(proc.stdout)["instances"][0]
 
     def test_fresh_state_file_is_reported_verbatim(self):

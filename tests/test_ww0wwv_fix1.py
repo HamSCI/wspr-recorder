@@ -136,19 +136,19 @@ def test_compare_flags_aliased_cycles(archive, tmp_path):
     assert st == 200 and st2 == 200
     by = {b["band"]: b for b in json.loads(body)["bands"]}
     assert by["30"]["wwv_limit_ppb"] == pytest.approx(50.0)
-    assert by["12"]["wwv_limit_ppb"] == pytest.approx(20.0)
-    assert by["10"]["wwv_limit_ppb"] == pytest.approx(20.0)
-    c30, c12 = by["30"]["cycles"][0], by["12"]["cycles"][0]
+    # 12 and 10 m are measured but no longer charted (c29690f); the
+    # 12 m cycle's drill-down still flags the alias
+    assert "12" not in by and "10" not in by
+    c30 = by["30"]["cycles"][0]
     # hf-timestd's L2 doppler_hz is the unreliable fallback: its own
     # +-0.5 Hz range, and no difference against it
     assert by["30"]["wwv_limit_hz"] == 0.5
     assert by["30"]["wwv"]["reliable"] is False and "unreliable" in by["30"]["wwv"]["source"]
     assert c30["wwv_alias"] is False and c30["diff_ppb"] is None and c30["wwv_unreliable"]
     # 12 m: WW0WWV -20.7 ppb is past what WWV 25 MHz resolves (+-20 ppb)
-    assert c12["wwv_alias"] is True and c12["diff_ppb"] is None
-    assert c12["wwv_ppb"] == pytest.approx(-10.0)
     d = json.loads(body2)
     assert d["wwv_alias"] is True and d["diff_ppb"] is None and d["wwv_limit_ppb"] == pytest.approx(20.0)
+    assert d["wwv_ppb"] == pytest.approx(-10.0)
 
 
 def test_page_says_may_be_aliased():
@@ -197,7 +197,8 @@ def test_summary_failure_skips_the_file_and_logs_once(archive, monkeypatch, capl
         _stop(srv)
     assert st == 200 and st2 == 200
     by = {b["band"]: b for b in json.loads(body)["bands"]}
-    assert by["12"]["cycles"] == [] and len(by["30"]["cycles"]) == 1
+    # 12 m is still summarized (so the bad file is logged) but not charted (c29690f)
+    assert "12" not in by and len(by["30"]["cycles"]) == 1
     assert sum("2056_W2_WW0WWV_24926049.463.wav" in r.getMessage() for r in caplog.records) == 1
 
 
