@@ -12,6 +12,7 @@ import json
 import shutil
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -328,7 +329,7 @@ def test_compare_is_gzipped_when_asked_and_cached(archive):
 
 
 def test_day_cache_rebuilds_when_stale_and_keeps_few_days():
-    c = cb.DayCache(fresh_s=0.0, keep=2)
+    c = cb.DayCache(fresh_s=0.0, keep=2, clock=lambda: cb.day_epoch("20261101"))
     n = []
     build = lambda d: n.append(d) or {"date": d}              # noqa: E731
     raw, gz = c.get("20261101", build)
@@ -337,3 +338,47 @@ def test_day_cache_rebuilds_when_stale_and_keeps_few_days():
     assert n == ["20261101", "20261101"]                      # fresh_s 0: always rebuilt
     c.get("20261102", build); c.get("20261103", build)
     assert list(c._d) == ["20261102", "20261103"]
+
+
+def test_final_day_is_kept_and_a_changing_day_is_not():
+    """A day over for DAY_FINAL_AFTER_S is built once; today, and a day whose
+    WWV is still being measured, go stale after fresh_s."""
+    now = cb.day_epoch("20261115") + 86400 + cb.DAY_FINAL_AFTER_S + 1
+    c = cb.DayCache(fresh_s=0.0, keep=4, clock=lambda: now)
+    n = []
+    c.get("20261115", lambda d: n.append(d) or {"bands": []})
+    c.get("20261115", lambda d: n.append(d) or {"bands": []})
+    assert n == ["20261115"] and c.fresh("20261115")
+    c.get("20261114", lambda d: n.append(d) or {"bands": [{"wwv": {"pending": 3}}]})
+    assert not c.fresh("20261114")                            # WWV queued: not final
+    c.get("20261116", lambda d: n.append(d) or {"bands": []})
+    assert not c.fresh("20261116")                            # that day is still today
+
+
+def test_a_visitor_joins_the_build_in_progress():
+    c = cb.DayCache(keep=4)
+    started, release, n = threading.Event(), threading.Event(), []
+
+    def slow(d):
+        n.append(d); started.set(); release.wait(5)
+        return {"date": d}
+    t = threading.Thread(target=c.warm, args=("20261115", slow)); t.start()
+    assert started.wait(5) and c.building("20261115")
+    got = []
+    v = threading.Thread(target=lambda: got.append(c.get("20261115", slow))); v.start()
+    time.sleep(0.2)
+    release.set(); t.join(5); v.join(5)
+    assert n == ["20261115"] and json.loads(got[0][0]) == {"date": "20261115"}
+    assert not c.building("20261115")
+
+
+def test_warm_once_builds_every_listed_day_then_only_today(archive, tmp_path):
+    (archive / "20261114").mkdir()
+    srv = cb.build_server(archive, "127.0.0.1", 0)
+    try:
+        srv.days.clock = lambda: cb.day_epoch("20261116") + 86400   # both days final
+        assert cb.warm_once(srv, today="20261117") == ["20261117", "20261115", "20261114"]
+        assert cb.warm_once(srv, today="20261117") == ["20261117"]
+        assert srv.days.fresh("20261115")
+    finally:
+        srv.server_close()

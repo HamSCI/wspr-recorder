@@ -97,6 +97,12 @@ MAX_CONCURRENT = 8
 COMPARE_FRESH_S = 90.0
 WARM_EVERY_S = 60.0
 COMPARE_DAYS_KEPT = 4
+# A day is final this long after its UTC midnight end (late carrier files have
+# landed by then); a final day with no WWV still queued is never rebuilt.
+DAY_FINAL_AFTER_S = 3600.0
+# The warm thread's niceness (the unit already runs at Nice=10): an idle
+# rebuild must not take CPU from radiod and the decoders.
+WARM_NICE = 19
 GZIP_MIN_BYTES = 1024
 
 
@@ -243,7 +249,7 @@ class CarrierCache:
     summary is a few hundred bytes; a track (with the decode's JSON) is
     about 10 KB, so the defaults hold well under 10 MB."""
 
-    DEFAULT_LIMITS = {"summary": 8000, "track": 300}
+    DEFAULT_LIMITS = {"summary": 12000, "track": 300}
 
     def __init__(self, limits: Optional[Dict[str, int]] = None):
         self.limits = dict(self.DEFAULT_LIMITS, **(limits or {}))
@@ -679,17 +685,50 @@ def _env_list(v: Optional[str]) -> List[str]:
     return [x.strip() for x in (v or "").replace(" ", ",").split(",") if x.strip()]
 
 
-class DayCache:
-    """Each day's /api/compare as encoded JSON and its gzip, kept
-    COMPARE_FRESH_S; concurrent requests for a stale day share one build.
-    ``warm()`` rebuilds today's so the page seldom waits for one."""
+def day_final(date: str, now: Optional[float] = None) -> bool:
+    """True once `date` (YYYYMMDD) ended DAY_FINAL_AFTER_S ago: its files
+    no longer change."""
+    now = time.time() if now is None else now
+    return now >= day_epoch(date) + 86400 + DAY_FINAL_AFTER_S
 
-    def __init__(self, fresh_s: float = COMPARE_FRESH_S, keep: int = COMPARE_DAYS_KEPT):
+
+def _wwv_pending(obj) -> bool:
+    try:
+        return any((b.get("wwv") or {}).get("pending") for b in obj.get("bands") or ())
+    except AttributeError:
+        return False
+
+
+class DayCache:
+    """Each day's /api/compare as encoded JSON and its gzip.  A day still
+    changing (today; yesterday until DAY_FINAL_AFTER_S past its end; any day
+    with WWV still being measured) is kept COMPARE_FRESH_S; a final day is
+    kept until evicted.  Concurrent requests for a stale day share one
+    build (a visitor joins the warm thread's build in progress).
+    start_warm() keeps today's fresh and builds every other day ahead of
+    the page."""
+
+    def __init__(self, fresh_s: float = COMPARE_FRESH_S, keep: int = COMPARE_DAYS_KEPT,
+                 clock=time.time):
         self.fresh_s = fresh_s
         self.keep = keep
-        self._d: "OrderedDict[str, Tuple[float, bytes, bytes]]" = OrderedDict()
+        self.clock = clock
+        # date -> (monotonic built, final, raw, gzip)
+        self._d: "OrderedDict[str, Tuple[float, bool, bytes, bytes]]" = OrderedDict()
         self._lock = threading.Lock()
         self._flight = SingleFlight()
+        self._building: set = set()
+
+    def fresh(self, date: str) -> bool:
+        with self._lock:
+            return self._fresh(self._d.get(date))
+
+    def _fresh(self, hit) -> bool:
+        return bool(hit) and (hit[1] or time.monotonic() - hit[0] < self.fresh_s)
+
+    def building(self, date: str) -> bool:
+        with self._lock:
+            return date in self._building
 
     @staticmethod
     def encode(obj) -> Tuple[bytes, bytes]:
@@ -699,15 +738,24 @@ class DayCache:
     def get(self, date: str, build) -> Tuple[bytes, bytes]:
         with self._lock:
             hit = self._d.get(date)
-            if hit and time.monotonic() - hit[0] < self.fresh_s:
+            if self._fresh(hit):
                 self._d.move_to_end(date)
-                return hit[1], hit[2]
+                return hit[2], hit[3]
         return self._flight.do(date, lambda: self._build(date, build))
 
     def _build(self, date: str, build) -> Tuple[bytes, bytes]:
-        raw, gz = self.encode(build(date))
         with self._lock:
-            self._d[date] = (time.monotonic(), raw, gz)
+            self._building.add(date)
+        try:
+            final = day_final(date, self.clock())       # before the build: files may land during it
+            obj = build(date)
+            final = final and not _wwv_pending(obj)
+            raw, gz = self.encode(obj)
+        finally:
+            with self._lock:
+                self._building.discard(date)
+        with self._lock:
+            self._d[date] = (time.monotonic(), final, raw, gz)
             self._d.move_to_end(date)
             while len(self._d) > self.keep:
                 self._d.popitem(last=False)
@@ -717,17 +765,54 @@ class DayCache:
         self._flight.do(date, lambda: self._build(date, build))
 
 
+def _lower_thread_priority(nice: int = WARM_NICE) -> None:
+    """Make the calling thread (Linux: a thread is its own task) as nice as
+    `nice`; elsewhere, or if not allowed, leave it."""
+    try:
+        tid = threading.get_native_id()
+        cur = os.getpriority(os.PRIO_PROCESS, tid)
+        if cur < nice:
+            os.setpriority(os.PRIO_PROCESS, tid, nice)
+    except (AttributeError, OSError):
+        pass
+
+
+def warm_once(srv, today: Optional[str] = None) -> List[str]:
+    """One pass of the warm thread: rebuild today's, then build every other
+    listed day the cache does not hold fresh (newest first, at most
+    srv.days.keep).  Returns the dates built."""
+    today = today or datetime.now(timezone.utc).strftime("%Y%m%d")
+    build = lambda d: compare(srv.root, d, srv.wwv, srv.cache, srv.call,  # noqa: E731
+                              noise=srv.noise)
+    want = [today] + [d for d in dates(srv.root) if d != today]
+    built = []
+    for date in want[:srv.days.keep]:
+        if date != today and srv.days.fresh(date):
+            continue
+        t0 = time.monotonic()
+        try:
+            srv.days.warm(date, build)
+        except Exception:                             # noqa: BLE001 -- keep warming
+            logger.warning("carrier browser: warming %s failed", date, exc_info=True)
+            continue
+        built.append(date)
+        if date != today:
+            logger.info("carrier browser: built %s in %.0f s", date, time.monotonic() - t0)
+    return built
+
+
 def start_warm(srv, every_s: float = WARM_EVERY_S) -> threading.Thread:
-    """Rebuild today's comparison every `every_s` in the background (each file is
-    measured once; srv.cache keeps the results)."""
+    """In the background, at low priority: build every listed day at startup,
+    then every `every_s` rebuild today's and build any day not held fresh
+    (yesterday's final version just after DAY_FINAL_AFTER_S past 00:00Z).
+    Each file is measured once; srv.cache keeps the results."""
     def loop():
+        _lower_thread_priority()
         while True:
-            date = datetime.now(timezone.utc).strftime("%Y%m%d")
             try:
-                srv.days.warm(date, lambda d: compare(srv.root, d, srv.wwv, srv.cache,
-                                                      srv.call, noise=srv.noise))
+                warm_once(srv)
             except Exception:                         # noqa: BLE001 -- keep warming
-                logger.warning("carrier browser: warming %s failed", date, exc_info=True)
+                logger.warning("carrier browser: warm pass failed", exc_info=True)
             time.sleep(every_s)
     t = threading.Thread(target=loop, name="carrier-browser-warm", daemon=True)
     t.start()
@@ -1113,7 +1198,8 @@ function dbScale(vals){vals=vals.filter(v=>v!=null&&isFinite(v));if(scale==="aut
 // ---- comparison view ----
 function rxSel(){return $("crx").value;}
 async function loadCompare(){const date=$("date").value;$("status").textContent="Loading "+dayLabel(date)+" ...";
- try{cmp=await j("/api/compare?date="+date);}catch(e){$("status").textContent=String(e);return;}
+ const slow=setTimeout(()=>{if($("date").value===date)$("status").textContent="Building "+dayLabel(date)+": the first view of a day not yet built takes about a minute ...";},3000);
+ try{cmp=await j("/api/compare?date="+date);}catch(e){clearTimeout(slow);$("status").textContent=String(e);return;}finally{clearTimeout(slow);}
  const cur=rxSel();$("crx").innerHTML="";cmp.receivers.forEach(r=>opt($("crx"),r));if(cmp.receivers.includes(cur))$("crx").value=cur;
  $("rxwrap").hidden=view!=="compare"||cmp.receivers.length<2;
  const n=cmp.bands.reduce((a,b)=>a+b.cycles.length,0),pc={};cmp.bands.forEach(b=>{const w=b.wwv||{};if(w.pending)pc[w.channel]=w.pending;});const pend=Object.values(pc).reduce((a,x)=>a+x,0);
