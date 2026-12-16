@@ -440,6 +440,17 @@ class DecoderRunner:
         decodes_path = self.work_dir / "fst4_decodes.dat"
         prev_lines = self._count_lines(decodes_path)
 
+        # For every FST4W spot it decodes, jt9 appends 12 kB of spectrum data
+        # to fort.52 (a Fortran write to a unit it never opened).  Nothing
+        # reads it, so it grew without limit in /dev/shm: 3.4 GB at KJ6MKI
+        # after 34 days, 2026-12-16.  Drop it before each run.
+        # Unlink, not truncate: another period's jt9 for this band may still
+        # have the file open, and it keeps its own copy until it exits.
+        try:
+            (self.work_dir / "fort.52").unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning(f"{self.band_name}: could not remove fort.52: {e}")
+
         # Touch sentinel files that jt9 expects
         (self.work_dir / "plotspec").touch()
         (self.work_dir / "decdata").touch()
