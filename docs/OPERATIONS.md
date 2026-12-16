@@ -62,6 +62,7 @@ Unix-socket JSON-RPC at `/run/wspr-recorder/control.sock`.
 wspr-ctl ping                   # {"pong": true}
 wspr-ctl health                 # exit 0 healthy, 2 unhealthy
 wspr-ctl decode-health          # cycles the decoders did not finish in time (exit 2 if any were lost)
+wspr-ctl impulse-noise          # bands where a noise blanker would help
 wspr-ctl status                 # full status (uptime, bands, timing, exec queue)
 wspr-ctl timing                 # chrony/hf-timestd source + tier
 wspr-ctl bands                  # per-band: ssrc, synced, ring minutes, packets, periods
@@ -275,6 +276,25 @@ minutes of headroom, and did it silently.
 wsprdaemon carries the same rule and the same names in
 `wd-decode-health.sh`, reported by `wsprdaemon.sh -b` (`wdb`), so one
 report reads the same on either system.
+
+### A band has impulse noise: `wspr-ctl impulse-noise`
+
+Power-line and switching noise arrives as short pulses that raise the
+noise `wsprd` sees. Each 2-minute WAV is checked for it
+([impulse_noise.py](../wspr_recorder/impulse_noise.py)): `ratio` is
+RMS over the median sample size (plain noise 1.48), and `gain dB` is
+what zeroing the pulses would win. A band raises one WARNING when 10 of
+its last 15 cycles reach both 2.0 and 2 dB, and clears at 3 or fewer.
+It is listed under `advisories` in `wspr-ctl health`, which stays
+healthy: this is advice, and the recorder does not blank anything.
+
+If the pulses repeat at 100 or 120 Hz, look for mains-powered equipment
+near the antenna or feed line first. On a KiwiSDR, try its noise
+blanker. ka9q-radio's `blank=` acts only on full-scale ADC samples, so
+it will not remove weaker pulses.
+
+`WSPR_IMPULSE_ALERT=0` turns the check off; `WSPR_IMPULSE_RATIO` and
+`WSPR_IMPULSE_GAIN_DB` change the thresholds.
 
 ### RSS grows steadily, Python heap flat
 

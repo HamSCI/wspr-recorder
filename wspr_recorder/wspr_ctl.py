@@ -8,6 +8,7 @@ Usage:
     wspr-ctl status          # Full status
     wspr-ctl health          # Quick health check
     wspr-ctl decode-health   # Which cycles the decoders did not finish in time
+    wspr-ctl impulse-noise   # Which bands a noise blanker would help
     wspr-ctl timing          # Timing information
     wspr-ctl bands           # List bands
     wspr-ctl band 20         # Status for specific band
@@ -24,6 +25,7 @@ import sys
 from pathlib import Path
 
 from .decode_health import read_event_log
+from .impulse_noise import render_impulse_noise
 from .ipc_server import IPCClient, IPCError
 
 DEFAULT_SOCKET = "/run/wspr-recorder/control.sock"
@@ -237,6 +239,11 @@ def main() -> int:
     dh_parser.add_argument("--json", action="store_true",
                            help="Raw JSON instead of the readable report")
 
+    in_parser = subparsers.add_parser(
+        "impulse-noise", help="Impulse noise per band, and where a noise blanker would help")
+    in_parser.add_argument("--json", action="store_true",
+                           help="Raw JSON instead of the readable report")
+
     # Band status (requires band name)
     band_parser = subparsers.add_parser("band", help="Get status for specific band")
     band_parser.add_argument("band_name", help="Band name (e.g., 20, 40, 80eu)")
@@ -269,6 +276,8 @@ def main() -> int:
     try:
         if args.command in method_map:
             method, params = method_map[args.command]
+        elif args.command == "impulse-noise":
+            method, params = "impulse_noise", None
         elif args.command == "band":
             method = "band_status"
             params = {"band": args.band_name}
@@ -286,7 +295,10 @@ def main() -> int:
         
         # Make the call
         result = asyncio.run(call_method(args.socket, method, params))
-        print(format_output(result, args.compact))
+        if args.command == "impulse-noise" and not args.json:
+            print(render_impulse_noise(result))
+        else:
+            print(format_output(result, args.compact))
         
         # For health command, return non-zero if unhealthy
         if args.command == "health" and isinstance(result, dict):

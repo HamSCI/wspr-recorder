@@ -47,6 +47,7 @@ from ka9q.recovery_ladder import RecoveryAction, RecoveryLadder
 from .hs_uploader_shim import WsprUploaderHs
 from .backlog_monitor import BacklogMonitor
 from .decode_health import HEALTH as DECODE_HEALTH
+from .impulse_noise import IMPULSES, measure_impulses
 
 logger = logging.getLogger(__name__)
 
@@ -1288,6 +1289,14 @@ class WsprRecorder:
             logger.debug(
                 "noise: cannot read WAV %s — skipping rms half", decoder_wav.name,
             )
+        elif IMPULSES.enabled:
+            # Would a noise blanker help this band?  Advice only.
+            try:
+                IMPULSES.record(str(request.rx_source or radiod_id), request.band_name,
+                                measure_impulses(samples, sr))
+            except Exception as exc:            # noqa: BLE001
+                logger.debug("%s: impulse-noise check failed: %s",
+                             request.band_name, exc)
         # The WAV's own format, not the configured one: a float32 writer
         # writes int16 while the decoders cannot read float.
         float_wav = wav_format_tag(decoder_wav) == 3
@@ -1776,6 +1785,7 @@ class WsprRecorder:
         # What the backlog has actually cost: decodes killed by their timeout,
         # decodes that outran their cycle, and cycles never decoded at all.
         status["decode_health"] = DECODE_HEALTH.summary()
+        status["impulse_noise"] = IMPULSES.summary()
         if self._memprofile:
             current, peak = tracemalloc.get_traced_memory()
             status["tracemalloc"] = {
@@ -1949,6 +1959,8 @@ class WsprRecorder:
             "executor_workers": self.executor._max_workers,
             "decode_backlog": assessment.as_dict(),
             "decode_health": DECODE_HEALTH.summary(window_s=3600.0),
+            # Advice, not faults: these never make the recorder unhealthy.
+            "advisories": IMPULSES.advisories(),
         }
     
     def _ipc_decode_health(self, params: Optional[Dict]) -> Dict:
@@ -1962,6 +1974,10 @@ class WsprRecorder:
             except (TypeError, ValueError):
                 pass
         return DECODE_HEALTH.summary(window_s=hours * 3600.0)
+
+    def _ipc_impulse_noise(self, params: Optional[Dict]) -> Dict:
+        """IPC: per-band impulse noise — which bands a noise blanker would help."""
+        return IMPULSES.summary()
 
     def _ipc_config(self, params: Optional[Dict]) -> Dict:
         """IPC: Get configuration summary."""
@@ -1989,6 +2005,7 @@ class WsprRecorder:
         self.ipc_server.register("band_status", self._ipc_band_status)
         self.ipc_server.register("health", self._ipc_health)
         self.ipc_server.register("decode_health", self._ipc_decode_health)
+        self.ipc_server.register("impulse_noise", self._ipc_impulse_noise)
         self.ipc_server.register("config", self._ipc_config)
         
         await self.ipc_server.start()
