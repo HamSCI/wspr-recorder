@@ -27,7 +27,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
-from ka9q import MultiStream, RadiodControl
+from ka9q import Encoding, MultiStream, RadiodControl, parse_encoding
 from ka9q.discovery import ChannelInfo
 
 from .config import Config, freq_to_band_name
@@ -184,16 +184,12 @@ def _wait_for_chrony_settled() -> bool:
 
 
 def _resolve_encoding(enc_str: str) -> int:
-    """Map config encoding string to ka9q.Encoding integer."""
-    mapping = {
-        "s16be": 2,
-        "s16le": 1,
-        "f32":   4,
-        "f32le": 4,
-        "f32be": 8,
-        "float": 4,  # legacy alias
-    }
-    return mapping.get(enc_str.lower(), 4)
+    """The config's encoding as a ka9q number; F32 when the name is unknown."""
+    try:
+        return parse_encoding(enc_str)
+    except ValueError as exc:
+        logger.warning("%s; asking for f32", exc)
+        return Encoding.F32LE
 
 
 def _band_producible(freq_hz: int, input_samprate_hz: Optional[int]) -> bool:
