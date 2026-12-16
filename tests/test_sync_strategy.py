@@ -26,6 +26,25 @@ def utc(year=2026, month=1, day=15, hour=0, minute=0, second=0, us=0):
 
 class TestRtpSyncStrategy:
 
+    def test_first_correlation_waits_for_a_fresh_radiod_pair(self):
+        """WB7ABP 2026-12-08: the first samples after a radiod restart came
+        before the new pair, and the band correlated 859 s off."""
+        ci = mock.Mock()
+        ci.anchor_age_s.return_value = 859.0
+        strategy = RtpSyncStrategy(SAMPLE_RATE)
+        strategy.set_channel_info(ci)
+        wall = utc(second=0, us=0)
+        with mock.patch("ka9q.rtp_to_utc", return_value=wall.timestamp()):
+            assert strategy.should_start_minute(500_000, 240, wall) is None
+            assert strategy.anchor is None
+            ci.anchor_age_s.return_value = 0.3
+            strategy.should_start_minute(500_240, 240, wall)
+            assert strategy.anchor is not None
+            # Correlated: an aging pair never stops the minutes after it.
+            ci.anchor_age_s.return_value = 900.0
+            nxt = strategy._next_boundary
+            assert strategy.should_start_minute(nxt & 0xFFFFFFFF, 240, wall) is not None
+
     def test_correlation_and_boundary_detection(self):
         """First packet at :58s -> boundary should fire ~2s later."""
         strategy = RtpSyncStrategy(SAMPLE_RATE)

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Protocol, TYPE_CHECKING
 
-from hamsci_dsp.timing import AnchorUTC, acquire_anchor_utc
+from hamsci_dsp.timing import AnchorUTC, FreshPairGate, acquire_anchor_utc
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +132,7 @@ class RtpSyncStrategy(SyncStrategy):
         # client wall clock — see _acquire_reference_utc.
         self._channel_info = channel_info
         # Correlation state
+        self._pair_gate = FreshPairGate()
         self._correlated = False
         # hamsci_dsp.timing.acquire_anchor_utc's vocabulary, shared with
         # psk/meteor: "rtp_to_utc+authority" | "rtp_to_utc" |
@@ -277,6 +278,10 @@ class RtpSyncStrategy(SyncStrategy):
         unwrapped = self._unwrap(rtp_timestamp)
 
         if not self._correlated:
+            # Right after a radiod restart the pair held may predate it; a
+            # correlation on it mislabels every minute.  Ask again next packet.
+            if not self._pair_gate.ready(self._channel_info):
+                return None
             self._correlate(rtp_timestamp, wall_clock)
             # Check if this first packet already spans the boundary
             # (unlikely but possible if we start right at the boundary)
