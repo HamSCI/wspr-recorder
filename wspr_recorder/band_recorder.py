@@ -11,6 +11,7 @@ Per-band recording logic:
 import logging
 import math
 import os
+import time
 import numpy as np
 
 from dataclasses import dataclass, field
@@ -353,6 +354,17 @@ class BandRecorder:
         # seeded from the anchor on first sight; advanced as slots are
         # harvested.  Cleared on reset() so a re-anchor re-seeds.
         self._slot_next_utc: dict = {}
+        # A cycle cannot finish before its nominal end: its samples arrive in
+        # real time.  One that does, by more than this, carries a wrong label
+        # (a new radiod's clock pair read against an old sample; KJ6MKI
+        # 2026-12-16, 4 h 13 m ahead).  0 or less turns the check off.
+        try:
+            self._wallclock_guard_sec = float(
+                os.environ.get("WSPR_WALLCLOCK_GUARD_SEC", "5.0"))
+        except ValueError:
+            self._wallclock_guard_sec = 5.0
+        self.periods_refused: int = 0        # survives reset()
+        self._refusing = False               # logs once per episode
 
     def on_samples(self, samples: np.ndarray, quality) -> None:
         """Process samples from ka9q-python MultiStream callback.
@@ -476,9 +488,7 @@ class BandRecorder:
                 # reset.  The next packets re-anchor on the next clean
                 # minute boundary via the sync strategy — the wsprdaemon-v3
                 # "wait for the next :59→:00 transition" recovery.
-                if self._resync_requested:
-                    self._resync_requested = False
-                    self.reset()
+                if self._take_resync_request():
                     return
 
         # Write-path harvest (throttled to ~1 s of audio): decouples slot
@@ -488,6 +498,36 @@ class BandRecorder:
                 >= self.sample_rate):
             self._last_harvest_off = self._ring.absolute_sample_count
             self._harvest_ready_slots()
+            self._take_resync_request()
+
+    def _take_resync_request(self) -> bool:
+        """Reset if a check asked for it; True when it did."""
+        if not self._resync_requested:
+            return False
+        self._resync_requested = False
+        self.reset()
+        return True
+
+    def _later_than_now(self, start_utc: float, period_sec: int) -> bool:
+        """This complete cycle's nominal end has not come yet, so its label
+        is wrong and its spots would carry a time that has not happened.
+        Refuse it and re-correlate."""
+        early_by = start_utc + period_sec - time.time()
+        if self._wallclock_guard_sec <= 0 or early_by <= self._wallclock_guard_sec:
+            self._refusing = False
+            return False
+        self.periods_refused += 1
+        self._resync_requested = True
+        if not self._refusing:
+            self._refusing = True
+            logger.error(
+                "TIMING FAULT rx=%s mode=wspr %s: a %ds cycle labelled %s ends "
+                "%.0f s from now; the RTP→UTC anchor runs ahead of UTC (radiod "
+                "restarted?).  Not decoding it; re-correlating.  Logged once "
+                "per episode",
+                self.rx_source, self.band_name, period_sec,
+                datetime.fromtimestamp(start_utc, tz=timezone.utc), early_by)
+        return True
 
     def _anchor_utc_now(self) -> Optional[float]:
         """Live UTC of the FIXED anchor sample (``_first_rtp_timestamp``) per
@@ -769,6 +809,8 @@ class BandRecorder:
                 if leading_off < start_off + n_samples:
                     # Slot's audio hasn't fully arrived yet.
                     break
+                if self._later_than_now(nxt, period_sec):
+                    return
 
                 start_wallclock = datetime.fromtimestamp(nxt, tz=timezone.utc)
                 start_rtp = (self._first_rtp_timestamp + start_off) & 0xFFFFFFFF
