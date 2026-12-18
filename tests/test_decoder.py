@@ -1,5 +1,6 @@
 """Tests for decoder invocation and spot parsing."""
 
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -9,10 +10,27 @@ from wspr_recorder.callsign_db import CallsignDB
 from wspr_recorder.decoder import DecoderRunner, RawSpot
 
 
+_WORK_DIRS: list[Path] = []
+
+
+def _work_dir() -> Path:
+    """A temp work directory, removed after the test that made it."""
+    d = Path(tempfile.mkdtemp())
+    _WORK_DIRS.append(d)
+    return d
+
+
+@pytest.fixture(autouse=True)
+def _remove_work_dirs():
+    yield
+    while _WORK_DIRS:
+        shutil.rmtree(_WORK_DIRS.pop(), ignore_errors=True)
+
+
 def make_runner(work_dir: Path = None) -> DecoderRunner:
     """Create a DecoderRunner with a temp work directory."""
     if work_dir is None:
-        work_dir = Path(tempfile.mkdtemp())
+        work_dir = _work_dir()
     return DecoderRunner(
         band_name="20",
         frequency_hz=14095600,
@@ -212,7 +230,7 @@ class TestHash22Resolution:
         db = CallsignDB()
         runner = DecoderRunner(
             band_name="20", frequency_hz=14095600,
-            work_dir=Path(tempfile.mkdtemp()),
+            work_dir=_work_dir(),
             callsign_db=db,
         )
 

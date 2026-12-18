@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -22,10 +23,22 @@ from wspr_recorder.decoder import DecoderRunner, RawSpot
 from wspr_recorder.spot_sink import SCHEMA_VERSION, spot_to_row
 
 
+_WORK_DIRS: list[Path] = []
+
+
+@pytest.fixture(autouse=True)
+def _remove_work_dirs():
+    yield
+    while _WORK_DIRS:
+        shutil.rmtree(_WORK_DIRS.pop(), ignore_errors=True)
+
+
 def _runner(**kw) -> DecoderRunner:
+    work_dir = Path(tempfile.mkdtemp())
+    _WORK_DIRS.append(work_dir)
     return DecoderRunner(
         band_name="20", frequency_hz=14_095_600,
-        work_dir=Path(tempfile.mkdtemp()), callsign_db=CallsignDB(), **kw,
+        work_dir=work_dir, callsign_db=CallsignDB(), **kw,
     )
 
 

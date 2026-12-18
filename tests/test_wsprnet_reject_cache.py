@@ -8,6 +8,7 @@ hashtable.txt + fst4w_calls.txt before wsprd / jt9 read them.
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -399,6 +400,11 @@ class CallsignDBFilterTests(unittest.TestCase):
     """Verify that ``write_wsprd_hashtable`` and ``write_jt9_calls``
     actually drop suppressed calls."""
 
+    def _tmp_dir(self) -> Path:
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
     def test_write_wsprd_hashtable_filters_suppressed(self):
         path, cleanup = _fresh_db()
         from wspr_recorder.callsign_db import CallsignDB
@@ -417,7 +423,7 @@ class CallsignDBFilterTests(unittest.TestCase):
             db = CallsignDB(rx_call="AC0G/B4", sink_db_path=str(path))
             db.add_callsign("W4UK/P", "EM38", "20")
             db.add_callsign("KC1KOP", "FN31", "20")
-            ht = Path(tempfile.mkdtemp()) / "hashtable.txt"
+            ht = self._tmp_dir() / "hashtable.txt"
             n = db.write_wsprd_hashtable(ht)
             contents = ht.read_text()
             # KC1KOP should be there; W4UK/P should NOT
@@ -434,7 +440,7 @@ class CallsignDBFilterTests(unittest.TestCase):
         from wspr_recorder.callsign_db import CallsignDB
         db = CallsignDB(rx_call="")
         db.add_callsign("W4UK/P", "EM38", "20")
-        ht = Path(tempfile.mkdtemp()) / "hashtable.txt"
+        ht = self._tmp_dir() / "hashtable.txt"
         n = db.write_wsprd_hashtable(ht)
         self.assertEqual(n, 1)
         self.assertIn("W4UK/P", ht.read_text())
