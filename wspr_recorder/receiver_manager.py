@@ -517,10 +517,11 @@ class ReceiverManager:
         defaults = self.config.channel_defaults
         encoding_int = _resolve_encoding(defaults.encoding)
 
-        # `lifetime=None` when configured to 0 — distinguishes "no
-        # LIFETIME tag at all" from "finite N frames".
-        rlf = self.config.processing.radiod_lifetime_frames
-        lifetime_arg: Optional[int] = rlf if rlf > 0 else None
+        # Always send an explicit LIFETIME: 0 means "never expires" to
+        # radiod.  Omitting the tag (lifetime=None) would hand the channel
+        # radiod's default for tagless dynamic channels, which ka9q-radio
+        # PR #316 sets to 20 s.
+        lifetime_arg: int = self.config.processing.radiod_lifetime_frames
 
         try:
             info = self._control.ensure_channel(
@@ -581,7 +582,8 @@ class ReceiverManager:
                 on_stream_restored=self._follow_restore(sink.on_stream_restored),
                 lifetime=lifetime_arg,
             )
-            if lifetime_arg is not None:
+            if lifetime_arg > 0:
+                # Only a finite lifetime needs the keep-alive.
                 self._lifetime_entries.append((multi, info.ssrc))
 
             # Reprovision ring-buffer leak fix (root-caused 2026-06-06):
@@ -652,8 +654,8 @@ class ReceiverManager:
         defaults = self.config.channel_defaults
         target_rate = defaults.sample_rate
         encoding_int = _resolve_encoding(defaults.encoding)
-        rlf = self.config.processing.radiod_lifetime_frames
-        lifetime_arg: Optional[int] = rlf if rlf > 0 else None
+        # Explicit LIFETIME, 0 included (see _provision).
+        lifetime_arg: int = self.config.processing.radiod_lifetime_frames
 
         # Settle delay: the Task #46 revert manifests several seconds
         # after the ensure_channel call returns success.  Running a

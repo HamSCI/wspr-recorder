@@ -2,7 +2,7 @@
 
 wspr-recorder can opt into ka9q-python / radiod's LIFETIME tag via
 ``[processing] radiod_lifetime_frames``.  The default is 0 (infinite,
-no LIFETIME tag) because a positive value triggers a keepalive-vs-
+sent as an explicit LIFETIME 0) because a positive value triggers a keepalive-vs-
 expiry race in radiod that wedges channels at Template defaults —
 see the docstring on ``ProcessingConfig.radiod_lifetime_frames``
 for the full diagnosis.
@@ -70,7 +70,7 @@ class ConfigDefaultsTests(unittest.TestCase):
         cfg = load_config(str(path))
         self.assertEqual(cfg.processing.radiod_lifetime_frames, 3000)
 
-    def test_zero_means_no_lifetime_tag(self):
+    def test_zero_is_accepted(self):
         path = self._write_config(
             "[processing]\nradiod_lifetime_frames = 0\n" + _MIN_TOML
         )

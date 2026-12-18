@@ -305,8 +305,11 @@ class ProcessingConfig:
     lifetime on every active SSRC every (frames / 4) seconds while
     running.
 
-    **Default is 0 (infinite — no LIFETIME tag, no keep-alive)** to avoid
-    a keepalive-vs-expiry race in radiod that wedges channels:
+    **Default is 0 (infinite — an explicit LIFETIME 0, no keep-alive)**.
+    The recorder always sends the tag: radiod gives a dynamic channel
+    created without one its default lifetime, which ka9q-radio PR #316
+    sets to 20 s.  A finite value is off by default to avoid a
+    keepalive-vs-expiry race in radiod that wedges channels:
 
       * Under load with multiple sources, the keepalive thread can slip
         past the channel idle window.

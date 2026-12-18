@@ -119,8 +119,8 @@ hidden = true
 
 # --- Processing (advanced) ------------------------------------------
 #
-# Tier 1 — radiod_lifetime_frames defaults to 0 (infinite — no
-# LIFETIME tag, no keep-alive) per a 20-line docstring in
+# Tier 1 — radiod_lifetime_frames defaults to 0 (infinite — an
+# explicit LIFETIME 0, no keep-alive) per a 20-line docstring in
 # wspr_recorder/config.py documenting the keepalive-vs-expiry wedge
 # under load.  Non-zero is a calculated trade-off, not an operator
 # knob; keep it off the wizard surface.
