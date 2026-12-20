@@ -17,6 +17,16 @@ This pool fixes the ordering the way the operator asked for it:
     job is only ever started when there is NO shorter job waiting.  So
     every 2-minute decode in a cycle drains before any F15/F30 begins.
 
+  * **Short decodes can be spread out (opt-in).**  At each even minute
+    every band's 2-minute decode lands at once, and with one worker per
+    CPU they all run together for a few seconds — on AC0G-B4, 2026-12-20,
+    up to 8 wsprd in the first 5 s, on top of FT8's :00 slot.
+    ``max_short_inflight`` caps how many 2- and 5-minute decodes run at
+    once, so the same work spreads across the cycle instead of stacking
+    in its first seconds (psk-recorder did the same for FT8/FT4 by
+    letting one resident jt9 decode a group of bands in turn).  Jobs
+    with no period (WAV writes) never count against it.  Off by default.
+
   * **Long decodes can't monopolise the pool.**  At most
     ``max_long_inflight`` long jobs run at once; the remaining workers
     are reserved so a short decode arriving mid-F30-wave starts
@@ -70,6 +80,11 @@ class PriorityDecodePool:
         max_long_inflight: max long (>= LONG_PERIOD_SECONDS) jobs that may
             run concurrently.  The rest of the workers stay available for
             short jobs.  Clamped to ``[1, max_workers]``.
+        max_short_inflight: max short decodes (0 < period <
+            LONG_PERIOD_SECONDS) that may run concurrently.  None (the
+            default) means no cap beyond the worker count.  While short
+            decodes wait for a slot, no long decode starts: short work
+            still drains first.
         thread_name_prefix: prefix for worker thread names.
     """
 
@@ -78,6 +93,7 @@ class PriorityDecodePool:
         max_workers: int,
         *,
         max_long_inflight: Optional[int] = None,
+        max_short_inflight: Optional[int] = None,
         thread_name_prefix: str = "decode",
     ) -> None:
         self._max_workers = max(1, int(max_workers))
@@ -86,6 +102,10 @@ class PriorityDecodePool:
             # let long jobs take more than half the pool.
             max_long_inflight = max(1, self._max_workers // 2)
         self._max_long_inflight = max(1, min(int(max_long_inflight), self._max_workers))
+        self._max_short_inflight = (
+            None if max_short_inflight is None
+            else max(1, min(int(max_short_inflight), self._max_workers)))
+        self._short_inflight = 0
 
         # Two heaps under one lock/condition.  Short jobs are strictly
         # preferred, so an idle worker always empties ``_short`` before
@@ -165,7 +185,8 @@ class PriorityDecodePool:
         with self._cond:
             self._shutdown = True
             if cancel_futures:
-                for _, _, _, _, _, fut in self._short + self._long:
+                for entry in self._short + self._long:
+                    fut = entry[5]
                     fut.cancel()
                 self._short.clear()
                 self._long.clear()
@@ -202,8 +223,17 @@ class PriorityDecodePool:
         with self._cond:
             while True:
                 if self._short:
-                    entry = heapq.heappop(self._short)
-                    return entry
+                    top = self._short[0][0]
+                    if top <= 0 or self._short_slot_free():
+                        entry = heapq.heappop(self._short)
+                        if top > 0:
+                            self._short_inflight += 1
+                        return entry
+                    # Short decodes wait for a slot (a running one frees it
+                    # and notifies, at shutdown too); a long one must not
+                    # jump ahead of them.
+                    self._cond.wait()
+                    continue
                 if self._long and self._long_inflight < self._max_long_inflight:
                     entry = heapq.heappop(self._long)
                     self._long_inflight += 1
@@ -221,6 +251,10 @@ class PriorityDecodePool:
                     return _SHUTDOWN
                 self._cond.wait()
 
+    def _short_slot_free(self) -> bool:
+        return (self._max_short_inflight is None
+                or self._short_inflight < self._max_short_inflight)
+
     def _worker_loop(self) -> None:
         while True:
             entry = self._take_next()
@@ -228,10 +262,13 @@ class PriorityDecodePool:
                 return
             period, _seq, fn, args, kwargs, future, _t_enq = entry
             is_long = period >= LONG_PERIOD_SECONDS
+            is_short = 0 < period < LONG_PERIOD_SECONDS
             if not future.set_running_or_notify_cancel():
                 # Future was cancelled before we started it.
                 if is_long:
                     self._release_long()
+                if is_short:
+                    self._release_short()
                 continue
             with self._cond:
                 self._running += 1
@@ -248,6 +285,16 @@ class PriorityDecodePool:
                     self._running -= 1
                 if is_long:
                     self._release_long()
+                if is_short:
+                    self._release_short()
+
+    def _release_short(self) -> None:
+        with self._cond:
+            if self._short_inflight > 0:
+                self._short_inflight -= 1
+            # notify_all: at shutdown every worker parked on the cap must
+            # wake to see the queue empty and exit, or join() hangs.
+            self._cond.notify_all()
 
     def _release_long(self) -> None:
         with self._cond:
@@ -283,14 +330,20 @@ def build_decode_pool() -> "PriorityDecodePool":
         workers = max(2, allowed)
     long_env = os.environ.get("WSPR_DECODE_LONG_SLOTS")
     long_slots = int(long_env) if long_env else None
+    # WSPR_DECODE_SHORT_SLOTS caps concurrent 2- and 5-minute decodes, which
+    # spreads the even-minute wave across the cycle.  Unset or 0: no cap.
+    short_env = os.environ.get("WSPR_DECODE_SHORT_SLOTS")
+    short_slots = int(short_env) if short_env and int(short_env) > 0 else None
     pool = PriorityDecodePool(
         workers,
         max_long_inflight=long_slots,
+        max_short_inflight=short_slots,
         thread_name_prefix="wav_decoder",
     )
     logger.info(
-        "decode pool: %d workers, <=%d concurrent long (>=%ds) decodes; "
-        "short periods run first",
+        "decode pool: %d workers, <=%d concurrent long (>=%ds) decodes, "
+        "<=%s concurrent short; short periods run first",
         pool.max_workers, pool._max_long_inflight, LONG_PERIOD_SECONDS,
+        pool._max_short_inflight or "no cap",
     )
     return pool

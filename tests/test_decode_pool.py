@@ -136,3 +136,94 @@ def test_no_period_attr_sorts_as_short():
 def test_threshold_classification():
     """F5 (300s) is short; F15 (900s) is the long boundary."""
     assert 300 < LONG_PERIOD_SECONDS <= 900
+
+
+def _peak_concurrency(pool, jobs, hold=0.05):
+    """Submit ``jobs`` (DecodeRequest stand-ins or None) and return the
+    peak number of jobs that ran at once, split by kind."""
+    lock = threading.Lock()
+    now = {"short": 0, "other": 0}
+    peak = {"short": 0, "other": 0}
+
+    def run(r=None):
+        kind = ("short" if r is not None and 0 < r.period_seconds < LONG_PERIOD_SECONDS
+                else "other")
+        with lock:
+            now[kind] += 1
+            peak[kind] = max(peak[kind], now[kind])
+        time.sleep(hold)
+        with lock:
+            now[kind] -= 1
+
+    for r in jobs:
+        if r is None:
+            pool.submit(run)
+        else:
+            pool.submit(run, r)
+    pool.shutdown(wait=True)
+    return peak
+
+
+def test_short_cap_bounds_concurrent_two_minute_decodes():
+    """17 bands' W2 decodes land at once; a cap of 2 runs them two at a time
+    (spread over the cycle) instead of one per worker."""
+    pool = PriorityDecodePool(8, max_short_inflight=2)
+    peak = _peak_concurrency(pool, [_Req(120)] * 17)
+    assert peak["short"] == 2
+
+
+def test_short_cap_default_off_keeps_todays_behaviour():
+    pool = PriorityDecodePool(8)
+    peak = _peak_concurrency(pool, [_Req(120)] * 17, hold=0.2)
+    assert peak["short"] == 8
+
+
+def test_short_cap_never_holds_back_non_decode_jobs():
+    """WAV writes carry no period: the cap must not queue them behind decodes."""
+    pool = PriorityDecodePool(6, max_short_inflight=1)
+    peak = _peak_concurrency(pool, [_Req(120)] * 6 + [None] * 5, hold=0.2)
+    assert peak["short"] == 1
+    assert peak["other"] >= 4
+
+
+def test_short_cap_still_runs_short_before_long():
+    """With the cap full, a free worker must not start a long decode while a
+    short one waits for a slot: short work still drains first."""
+    order = []
+    lock = threading.Lock()
+    gate = threading.Event()
+
+    def record(r):
+        gate.wait(5)
+        with lock:
+            order.append(r.period_seconds)
+
+    pool = PriorityDecodePool(4, max_short_inflight=1, max_long_inflight=4)
+    for p in (120, 120, 120, 1800):
+        pool.submit(record, _Req(p))
+    time.sleep(0.1)
+    gate.set()
+    pool.shutdown(wait=True)
+    assert order == [120, 120, 120, 1800]
+
+
+def test_shutdown_cancel_futures_cancels_queued_jobs():
+    gate = threading.Event()
+    pool = PriorityDecodePool(1)
+    pool.submit(lambda r: gate.wait(5), _Req(120))
+    time.sleep(0.05)
+    queued = [pool.submit(lambda r: None, _Req(p)) for p in (120, 1800)]
+    gate.set()
+    pool.shutdown(wait=True, cancel_futures=True)
+    assert all(f.cancelled() for f in queued)
+
+
+def test_build_pool_reads_short_slots_env(monkeypatch):
+    from wspr_recorder.decode_pool import build_decode_pool
+    monkeypatch.setenv("WSPR_DECODE_WORKERS", "4")
+    monkeypatch.setenv("WSPR_DECODE_SHORT_SLOTS", "2")
+    pool = build_decode_pool()
+    try:
+        assert pool._max_short_inflight == 2
+    finally:
+        pool.shutdown()

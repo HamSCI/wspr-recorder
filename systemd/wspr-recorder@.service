@@ -43,6 +43,12 @@ Environment=MALLOC_ARENA_MAX=2
 # not latency-critical; the wave queues into the idle inter-cycle
 # valleys instead.  Override per-host with a drop-in if needed.
 Environment=WSPR_DECODE_LONG_SLOTS=2
+# WSPR_DECODE_SHORT_SLOTS caps concurrent 2- and 5-minute decodes, so the
+# even-minute wave (one wsprd per band, all at once) spreads across the cycle
+# instead of stacking in its first seconds on top of FT8's :00 slot.  Unset
+# or 0 = no cap (one per worker).  Off until capacity step 3 measures it
+# (sigmond docs/CAPACITY-MEASUREMENT-PLAN.md); try it with a drop-in.
+#Environment=WSPR_DECODE_SHORT_SLOTS=2
 
 WorkingDirectory=/opt/git/sigmond/wspr-recorder
 
