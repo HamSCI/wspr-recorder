@@ -57,3 +57,43 @@ def test_rate_change_switches_mode():
     assert abs(n_out - round(n_in * 12000 / 12001.135)) <= 2
     r.set_in_rate(12000.0)
     assert r.passthrough
+
+
+# The direct windowed-sinc kernel the table replaced (wspr-recorder f47af91):
+# rebuilt per output sample, float64.  The table version must match it.
+def _reference(in_rate, chunks, out_rate=12000, half=16, beta=8.6):
+    win = np.kaiser(2 * half + 1, beta)
+    offs = np.arange(-half + 1, half + 1)
+    step = in_rate / out_rate
+    buf = np.zeros(2 * half)
+    base, pos, out = -2 * half, float(-(half - 1)), []
+    for x in chunks:
+        buf = np.concatenate([buf, np.asarray(x, np.float64)])
+        limit = base + len(buf) - 1 - half + 1
+        n = int(np.ceil((limit - pos) / step)) if limit > pos else 0
+        p = pos + step * np.arange(n)
+        ip = np.floor(p).astype(np.int64)
+        d = offs[None, :] - (p - ip)[:, None]
+        w = np.sinc(d) * np.interp(d, np.arange(-half, half + 1), win)
+        if n:
+            out.append(np.einsum("ij,ij->i", buf[(ip[:, None] + offs[None, :]) - base], w))
+        pos += step * n
+        drop = max(0, int(np.floor(pos)) - half + 1 - base)
+        buf, base = buf[drop:], base + drop
+    return np.concatenate(out) if out else np.empty(0)
+
+
+@pytest.mark.parametrize("rate", [12001.135, 11999.020338, 12003.7])
+def test_matches_the_direct_kernel(rate):
+    # Pi Zero 2 W, 2026-12-19: the direct kernel cost 21-28% of a core per Kiwi
+    # channel; the table must give the same audio (within float32) and count.
+    rng = np.random.default_rng(7)
+    t = np.arange(int(rate * 20)) / rate
+    x = (0.3 * np.sin(2 * np.pi * 1500 * t) + 0.05 * rng.standard_normal(len(t))).astype(np.float32)
+    sizes = rng.integers(1, 2000, size=400)
+    chunks = np.split(x, np.cumsum(sizes)[np.cumsum(sizes) < len(x)])
+    want = _reference(rate, chunks)
+    r = StreamResampler(rate)
+    got = np.concatenate([r.process(c) for c in chunks])
+    assert len(got) == len(want)
+    assert np.max(np.abs(got - want)) < 1e-6
