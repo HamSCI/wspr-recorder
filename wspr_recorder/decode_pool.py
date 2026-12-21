@@ -304,6 +304,11 @@ class PriorityDecodePool:
             self._cond.notify()
 
 
+# Concurrent short (2- and 5-minute) decodes when WSPR_DECODE_SHORT_SLOTS is
+# unset.  2 since v3.100 (Michael, 2026-12-21); 0 in the env turns the cap off.
+DEFAULT_SHORT_SLOTS = 2
+
+
 def build_decode_pool() -> "PriorityDecodePool":
     """Construct the pool sized from CPU affinity + env overrides.
 
@@ -331,9 +336,11 @@ def build_decode_pool() -> "PriorityDecodePool":
     long_env = os.environ.get("WSPR_DECODE_LONG_SLOTS")
     long_slots = int(long_env) if long_env else None
     # WSPR_DECODE_SHORT_SLOTS caps concurrent 2- and 5-minute decodes, which
-    # spreads the even-minute wave across the cycle.  Unset or 0: no cap.
+    # spreads the even-minute wave across the cycle.  Unset: 2 (on since
+    # v3.100).  0: no cap.
     short_env = os.environ.get("WSPR_DECODE_SHORT_SLOTS")
-    short_slots = int(short_env) if short_env and int(short_env) > 0 else None
+    short_n = int(short_env) if short_env else DEFAULT_SHORT_SLOTS
+    short_slots = short_n if short_n > 0 else None
     pool = PriorityDecodePool(
         workers,
         max_long_inflight=long_slots,

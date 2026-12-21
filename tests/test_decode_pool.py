@@ -227,3 +227,26 @@ def test_build_pool_reads_short_slots_env(monkeypatch):
         assert pool._max_short_inflight == 2
     finally:
         pool.shutdown()
+
+
+def test_build_pool_caps_short_decodes_at_two_by_default(monkeypatch):
+    # v3.100 (Michael, 2026-12-21): the cap is on unless an operator says 0.
+    from wspr_recorder.decode_pool import build_decode_pool
+    monkeypatch.setenv("WSPR_DECODE_WORKERS", "4")
+    monkeypatch.delenv("WSPR_DECODE_SHORT_SLOTS", raising=False)
+    pool = build_decode_pool()
+    try:
+        assert pool._max_short_inflight == 2
+    finally:
+        pool.shutdown()
+
+
+def test_build_pool_short_slots_zero_turns_the_cap_off(monkeypatch):
+    from wspr_recorder.decode_pool import build_decode_pool
+    monkeypatch.setenv("WSPR_DECODE_WORKERS", "4")
+    monkeypatch.setenv("WSPR_DECODE_SHORT_SLOTS", "0")
+    pool = build_decode_pool()
+    try:
+        assert not pool._max_short_inflight
+    finally:
+        pool.shutdown()
