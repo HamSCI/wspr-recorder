@@ -49,7 +49,7 @@ class GapEvent:
 # "still being filled" boundary — 600 s sits comfortably above the
 # 6 min worst case.  Cost is ~24 MB extra per F30 ring (480 s × 12
 # kHz × 4 bytes), per band, per instance — modest given 86 MB rings.
-RING_HEADROOM_SECONDS = 600
+RING_HEADROOM_SECONDS = int(os.environ.get("WSPR_RING_HEADROOM_SECONDS", "600"))
 
 
 # Timing-authority tier ranks (FIRST-PRINCIPLES §2).  Higher = better
@@ -222,7 +222,10 @@ class BandRecorder:
         # stations that legitimately run low are never alarmed.
         expect_tier: Optional[str] = None,
         tier_warmup_boundaries: Optional[int] = None,
+        # Ring sample type = the radio's native type (int16 for KiwiSDR).
+        ring_dtype=np.float32,
     ):
+        self._ring_dtype = ring_dtype
         self.ssrc = ssrc
         self.frequency_hz = frequency_hz
         self.band_name = band_name
@@ -343,6 +346,7 @@ class BandRecorder:
         self._ring = RingBuffer(
             capacity_seconds=capacity,
             sample_rate=sample_rate,
+            dtype=self._ring_dtype,
         )
 
         # Grid state — minute count and first-sync timestamps
@@ -821,7 +825,7 @@ class BandRecorder:
                 # (host_slot.py).  The offset is LOCKED here, so the deferred
                 # extract pulls the same slide-pinned window; it returns None
                 # (consumer skips) if the window has since been evicted.
-                if period_sec >= 900:
+                if period_sec >= int(os.environ.get('WSPR_DEFER_SLICE_MIN_PERIOD', '900')):
                     _ring = self._ring
                     _so, _ns, _wc, _rtp = start_off, n_samples, start_wallclock, start_rtp
                     def _extract(_ring=_ring, _s=_so, _n=_ns, _wc=_wc, _rtp=_rtp):
@@ -979,5 +983,6 @@ class BandRecorder:
         self._ring = RingBuffer(
             capacity_seconds=capacity,
             sample_rate=self.sample_rate,
+            dtype=self._ring_dtype,
         )
         self.stats = BandRecorderStats()

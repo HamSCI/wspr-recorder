@@ -65,7 +65,9 @@ logger = logging.getLogger(__name__)
 # 2-minute modes stay "short".  Matches the host_slot.py threshold so
 # the per-process reservation and the host-wide semaphore agree on which
 # decodes are the expensive ones.
-LONG_PERIOD_SECONDS = 900
+# WSPR_DECODE_LONG_MIN_PERIOD=300 makes F5 long too, for small hosts where
+# two concurrent F5 jt9s (~50 MB each) are the cycle-end memory peak.
+LONG_PERIOD_SECONDS = int(os.environ.get("WSPR_DECODE_LONG_MIN_PERIOD") or 900)
 
 
 # Sentinel pushed once per worker to unblock the take loop at shutdown.

@@ -438,13 +438,20 @@ class WavWriter:
             tmp_path = band_dir / f".{filename}.tmp"
             json_path = band_dir / f"{filename[:-4]}.json"
 
-            peak = float(np.abs(request.samples).max()) if len(request.samples) else 0.0
+            samples = request.samples
+            # int16 ring (KiwiSDR): report the peak in float units like before.
+            unit = 32768.0 if samples.dtype == np.int16 else 1.0
+            peak = (max(float(samples.max()), -float(samples.min())) / unit
+                    if len(samples) else 0.0)
             sample_format = self._period_sample_format()
             if sample_format == "float32":
                 # Pass the ring's float32 through untouched (IEEE float WAV,
                 # format tag 3).  No normalisation: absolute level survives.
                 scale = 1.0
-                self._write_float32_wav(tmp_path, request.samples)
+                # Converted in 1-s chunks inside the writer: no full-length
+                # float32 temp (an F5 int16 slice would otherwise grow
+                # 7.2 MB -> 3 x 14.4 MB of transient copies at the boundary).
+                self._write_float32_wav(tmp_path, samples, unit=unit)
             else:
                 # Per-period peak-normalize float32 → int16. Uses the full
                 # int16 range regardless of signal level, maximizing dynamic
@@ -453,15 +460,25 @@ class WavWriter:
                     scale = 32767.0 / peak
                 else:
                     scale = 1.0  # silent period — emit zeros
-                int16_samples = np.clip(
-                    request.samples * scale, -32768.0, 32767.0,
-                ).astype(np.int16)
+                # Normalize in 1-s chunks so no full-length float temp is
+                # ever allocated.  An int16 slice is our private copy, so
+                # it is rescaled in place.
+                scale_native = scale / unit
+                if samples.dtype == np.int16:
+                    int16_samples = samples
+                else:
+                    int16_samples = np.empty(len(samples), dtype=np.int16)
+                step = self.sample_rate
+                for i in range(0, len(samples), step):
+                    blk = samples[i:i + step].astype(np.float32) * scale_native
+                    np.clip(blk, -32768.0, 32767.0, out=blk)
+                    int16_samples[i:i + step] = blk.astype(np.int16)
 
                 with wave.open(str(tmp_path), 'wb') as wav:
                     wav.setnchannels(1)
                     wav.setsampwidth(2)
                     wav.setframerate(self.sample_rate)
-                    wav.writeframes(int16_samples.tobytes())
+                    wav.writeframes(memoryview(int16_samples).cast('B'))
 
             tmp_path.rename(wav_path)
 
@@ -565,7 +582,8 @@ class WavWriter:
                 wav.setframerate(self.sample_rate)
                 wav.writeframes(samples.tobytes())
     
-    def _write_float32_wav(self, path: Path, samples: np.ndarray) -> None:
+    def _write_float32_wav(self, path: Path, samples: np.ndarray,
+                           unit: float = 1.0) -> None:
         """
         Write float32 WAV file.
         
@@ -595,7 +613,14 @@ class WavWriter:
             # data chunk
             f.write(b'data')
             f.write(struct.pack('<I', data_size))
-            f.write(samples.astype('<f4').tobytes())
+            # Chunked: astype + tobytes on the whole slice made two extra
+            # full-length copies (29 MB for an F5 slice).  Byte-identical.
+            step = self.sample_rate
+            for i in range(0, num_samples, step):
+                blk = samples[i:i + step].astype('<f4')
+                if unit != 1.0:
+                    blk /= np.float32(unit)
+                f.write(memoryview(blk).cast('B'))
     
     def _write_json(self, path: Path, metadata: WavMetadata) -> None:
         """Write JSON sidecar file."""

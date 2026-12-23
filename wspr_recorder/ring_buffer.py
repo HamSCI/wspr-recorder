@@ -49,7 +49,8 @@ class RingBuffer:
     thread pool. No locking needed.
     """
 
-    def __init__(self, capacity_seconds: int, sample_rate: int = 12000):
+    def __init__(self, capacity_seconds: int, sample_rate: int = 12000,
+                 dtype=np.float32):
         """
         Args:
             capacity_seconds: Ring size in seconds. Rounded up to the next
@@ -63,7 +64,10 @@ class RingBuffer:
         self._samples_per_minute = sample_rate * 60
 
         total_samples = capacity_minutes * self._samples_per_minute
-        self._samples = np.zeros(total_samples, dtype=np.float32)
+        # Store the radio's native sample type: int16 for KiwiSDR PCM,
+        # float32 for radiod.  int16 halves the ring.
+        self._dtype = np.dtype(dtype)
+        self._samples = np.zeros(total_samples, dtype=self._dtype)
         self._capacity = total_samples
 
         self._write_pos: int = 0
@@ -102,14 +106,19 @@ class RingBuffer:
 
     def write_samples(self, samples: np.ndarray) -> None:
         """
-        Write float32 samples into the ring at the current write position.
+        Write samples into the ring at the current write position.
 
-        Handles wrap-around at the ring boundary. Caller must ensure
-        samples are float32 dtype.
+        Handles wrap-around at the ring boundary.  A float32 ring stores
+        float32 as given.  An int16 ring (KiwiSDR) takes int16 as is and
+        converts float input (int16/32768 scale) back to int16 PCM.
         """
         n = len(samples)
         if n == 0:
             return
+        if self._dtype == np.int16 and samples.dtype != np.int16:
+            # float in [-1, 1) (int16/32768, resampled) -> int16 PCM
+            samples = np.clip(np.rint(samples * np.float32(32768.0)),
+                              -32768.0, 32767.0).astype(np.int16)
 
         end_pos = self._write_pos + n
         if end_pos <= self._capacity:
@@ -130,7 +139,7 @@ class RingBuffer:
         """Fill `count` zero samples into the ring (gap fill)."""
         if count <= 0:
             return
-        zeros = np.zeros(count, dtype=np.float32)
+        zeros = np.zeros(count, dtype=self._dtype)
         self.write_samples(zeros)
 
     def record_gap(self, gap: GapEvent) -> None:
@@ -283,9 +292,9 @@ class RingBuffer:
             samples = self._samples[ring_start:ring_start + n_samples].copy()
         else:
             first_chunk = self._capacity - ring_start
-            part1 = self._samples[ring_start:self._capacity].copy()
-            part2 = self._samples[:n_samples - first_chunk].copy()
-            samples = np.concatenate([part1, part2])
+            samples = np.empty(n_samples, dtype=self._samples.dtype)
+            samples[:first_chunk] = self._samples[ring_start:self._capacity]
+            samples[first_chunk:] = self._samples[:n_samples - first_chunk]
 
         # Collect gaps overlapping [start_offset, end_offset), rebased to the
         # window start.  Gaps live on completed MinuteMarks plus the current
@@ -319,4 +328,5 @@ class RingBuffer:
             "absolute_sample_count": self._absolute_sample_count,
             "write_pos": self._write_pos,
             "memory_bytes": self._samples.nbytes,
+            "dtype": str(self._samples.dtype),
         }

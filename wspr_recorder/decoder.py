@@ -14,6 +14,7 @@ import re
 import shutil
 import struct
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -34,6 +35,11 @@ MAX_ALL_WSPR_SIZE = 200_000
 # modes, which really are racing the next cycle; LONG_DECODE_TIMEOUT_S to
 # F5/F15/F30, which are not (see decode_fst4w and decode_health.py).
 WSPRD_TIMEOUT_S = 110
+# WSPR_JT9_MAX_CONCURRENT=N lets at most N FST4W jt9 processes run at once
+# in this recorder (default: no limit).  On a 512 MB host, an F5 jt9 (~50-95 MB)
+# overlapping an F2 jt9 is the cycle-end memory peak; wsprd is not limited.
+_JT9_LIMIT = int(os.environ.get("WSPR_JT9_MAX_CONCURRENT") or 0)
+_JT9_SLOTS = threading.BoundedSemaphore(_JT9_LIMIT) if _JT9_LIMIT > 0 else None
 LONG_DECODE_TIMEOUT_S = 300
 
 
@@ -486,10 +492,16 @@ class DecoderRunner:
         ]
 
         try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=kill_after + 10,
-                cwd=str(self.work_dir),
-            )
+            if _JT9_SLOTS is not None:
+                _JT9_SLOTS.acquire()
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=kill_after + 10,
+                    cwd=str(self.work_dir),
+                )
+            finally:
+                if _JT9_SLOTS is not None:
+                    _JT9_SLOTS.release()
             if result.returncode != 0 and result.returncode != 1:
                 logger.warning(
                     f"{self.band_name}: jt9 exited {result.returncode}: "

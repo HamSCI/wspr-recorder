@@ -368,6 +368,7 @@ class WsprRecorder:
             executor=self.executor,
             sync_strategy=sync_strategy,
             rx_source=source_key,
+            ring_dtype="int16" if self._is_kiwi_source(source_key) else "float32",
         )
         self.band_recorders[(source_key, ssrc)] = recorder
 
