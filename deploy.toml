@@ -113,6 +113,11 @@ name    = "numpy"
 version = "1.20.0"
 venv    = "/opt/git/sigmond/wspr-recorder/venv"
 
+[[deps.pypi]]
+name    = "mfusepy"
+version = "3.2.0"
+venv    = "/opt/git/sigmond/wspr-recorder/venv"
+
 # jt9 (FST4W) + wsprd (WSPR) are NOT taken from the Debian `wsjtx` package.
 # sigmond builds them from pinned WSJT-X source, optimized for this host
 # (_build_wsjtx_decoders in bin/smd, run at install), installed to
@@ -124,6 +129,11 @@ venv    = "/opt/git/sigmond/wspr-recorder/venv"
 name = "whiptail"
 optional = true
 note = "drives scripts/config-wizard.sh; configurator falls back to stdin prompts if absent"
+
+[[deps.apt]]
+name = "fuse3"
+optional = true
+note = "libfuse3 for ring_fs (WSPR_RING_FS=1, systemd/60-ring-fs.conf.example); absent -> real WAVs in output_dir as before. Sigmond's install.sh installs it."
 
 # ---------------------------------------------------------------------------
 # Sigmond UI hooks (drop-in registration for `smd watch` + TUI Activity).
