@@ -34,7 +34,8 @@ dependencies = [
     "hamsci-dsp>=0.8.0",
     "websocket-client>=1.6",
     # ring_fs (opt-in, WSPR_RING_FS=1): pure-Python ctypes binding to libfuse3,
-    # which comes from apt (fuse3).  Imported only when ring_fs is on.
+    # which comes from apt (libfuse3-4; libfuse3-3 before Debian 13).  Imported
+    # only when ring_fs is on.
     "mfusepy>=3.2.0",
 ]
 

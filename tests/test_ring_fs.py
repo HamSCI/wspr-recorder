@@ -275,3 +275,25 @@ def test_inherited_fd_is_up_only_once_init_is_answered(tmp_path, monkeypatch,
     assert seen["target"] == "/dev/fd/7"
     assert not (tmp_path / "mnt").exists()     # the unit made the mount, not us
     fs.stop()
+
+
+def test_without_fusermount3_the_no_fd_mode_fails_cleanly(tmp_path, monkeypatch):
+    """A library-only station (libfuse3, no fuse3 package) has no fusermount3:
+    mounting without the unit's fd fails, and nothing raises on the way out."""
+    import types
+    from wspr_recorder import ring_fs as rf
+
+    def no_fusermount(*a, **k):
+        raise FileNotFoundError("fusermount3")
+
+    def fuse_that_cannot_mount(*a, **k):
+        raise RuntimeError("fuse: failed to exec fusermount3")
+
+    fake = types.SimpleNamespace(Operations=object, FuseOSError=OSError,
+                                 FUSE=fuse_that_cannot_mount)
+    monkeypatch.setattr(rf, "_load_mfusepy", lambda: fake)
+    monkeypatch.setattr(rf.subprocess, "run", no_fusermount)
+    monkeypatch.setattr(RingFS, "mounted", property(lambda self: True))
+    fs = RingFS(tmp_path / "mnt")
+    fs._fusermount_unmount()             # the helper swallows the missing binary
+    fs.stop()                            # and so does stop(), mounted or not
