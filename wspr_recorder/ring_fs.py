@@ -21,8 +21,10 @@ recorder's own cleanup, releases the lease.
 Opt-in: ``WSPR_RING_FS=1`` (mount point ``WSPR_RING_FS_DIR``, default
 ``$RUNTIME_DIRECTORY/ringfs`` when the unit sets ``RuntimeDirectory=``, else
 ``<output_dir>/.ringfs``).  Needs libfuse3 and the ``mfusepy`` binding;
-an unprivileged service also needs fusermount3 to work (setuid), which
-``NoNewPrivileges=yes`` prevents.  When the mount cannot be made the
+an unprivileged service then needs fusermount3 to work (setuid), which
+``NoNewPrivileges=yes`` prevents.  Instead the unit can mount as root with
+``ring_fs_mount`` and pass the /dev/fuse fd in (systemd's fd store); the
+recorder serves it as "/dev/fd/N" and keeps its full sandbox.  When the mount cannot be made the
 recorder logs why and keeps writing real WAVs.
 """
 
@@ -127,6 +129,24 @@ def _load_mfusepy():
     return mfusepy
 
 
+def inherited_fuse_fd(name: str = "ringfs") -> Optional[int]:
+    """The /dev/fuse fd systemd passed us (LISTEN_FDNAMES), already mounted
+    by ring_fs_mount as root; None when there is none."""
+    try:
+        if int(os.environ.get("LISTEN_PID", "0")) != os.getpid():
+            return None
+        n = int(os.environ.get("LISTEN_FDS", "0"))
+    except ValueError:
+        return None
+    names = os.environ.get("LISTEN_FDNAMES", "").split(":")
+    for i in range(n):
+        if i < len(names) and names[i] == name:
+            fd = 3 + i
+            os.set_inheritable(fd, False)       # never into wsprd/jt9
+            return fd
+    return None
+
+
 class RingFS:
     """A flat, read-only FUSE directory of RingWav files.
 
@@ -134,8 +154,12 @@ class RingFS:
     so reads come straight from the recorder's own ring buffers.
     """
 
-    def __init__(self, mountpoint: Path):
+    def __init__(self, mountpoint: Path, fuse_fd: Optional[int] = None):
         self.mountpoint = Path(mountpoint)
+        # Set: serve this already-mounted /dev/fuse fd (ring_fs_mount made the
+        # mount as root) instead of mounting through setuid fusermount3.
+        self.fuse_fd = fuse_fd
+        self._ready = threading.Event()
         self._files: Dict[str, RingWav] = {}
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
@@ -195,11 +219,15 @@ class RingFS:
             logger.warning("ring_fs: cannot load mfusepy/libfuse3 (%s); "
                            "writing real WAVs", e)
             return False
-        self._unmount_stale()
-        self.mountpoint.mkdir(parents=True, exist_ok=True)
+        if self.fuse_fd is None:
+            self._unmount_stale()
+            self.mountpoint.mkdir(parents=True, exist_ok=True)
         saved = {s: _signal.getsignal(s)
                  for s in (_signal.SIGINT, _signal.SIGTERM, _signal.SIGHUP)}
         ops = _make_operations(mfusepy, self)
+
+        target = (f"/dev/fd/{self.fuse_fd}" if self.fuse_fd is not None
+                  else str(self.mountpoint))
 
         def run():
             try:
@@ -207,7 +235,7 @@ class RingFS:
                 # the page cache (that would be the copy we set out to
                 # avoid).  Zero timeouts: names are reused across cycles,
                 # and a cached size from a previous file would be wrong.
-                mfusepy.FUSE(ops, str(self.mountpoint), foreground=True,
+                mfusepy.FUSE(ops, target, foreground=True,
                              nothreads=True, ro=True, default_permissions=True,
                              direct_io=True, entry_timeout=0, attr_timeout=0,
                              negative_timeout=0,
@@ -219,7 +247,7 @@ class RingFS:
         self._thread = threading.Thread(target=run, name="ring-fs", daemon=True)
         self._thread.start()
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and not self.mounted:
+        while time.monotonic() < deadline and not self._is_up():
             if not self._thread.is_alive():
                 break
             time.sleep(0.05)
@@ -229,7 +257,7 @@ class RingFS:
                     _signal.signal(s, h)
                 except (ValueError, OSError):
                     pass
-        if not self.mounted:
+        if not self._is_up():
             # A slow mount may still come up after we give up: take it down
             # and end the FUSE thread, or it would outlive this RingFS with
             # nobody to stop it (B3-dev review, 2026-12-24).
@@ -241,8 +269,17 @@ class RingFS:
                     self.mountpoint)
         return True
 
+    def _is_up(self) -> bool:
+        # With an inherited fd the mount exists before we serve it: up means
+        # libfuse has answered the kernel's INIT.
+        return self._ready.is_set() if self.fuse_fd is not None else self.mounted
+
     def _abandon(self) -> None:
         """Unmount (lazily) whatever the FUSE thread mounted and wait for it."""
+        if self.fuse_fd is not None:
+            # Not ours to unmount (no privilege); the unit's ExecStopPost does.
+            # The loop never got INIT, so nothing will open a file here.
+            return
         try:
             subprocess.run(["fusermount3", "-u", "-z", str(self.mountpoint)],
                            capture_output=True, timeout=10)
@@ -252,7 +289,7 @@ class RingFS:
             self._thread.join(timeout=10)
 
     def stop(self) -> None:
-        if self.mounted:
+        if self.mounted and self.fuse_fd is None:
             subprocess.run(["fusermount3", "-u", "-z", str(self.mountpoint)],
                            capture_output=True, timeout=10)
         with self._lock:
@@ -280,6 +317,9 @@ def _make_operations(mfusepy, fs: RingFS):
 
     class Ops(mfusepy.Operations):
         use_ns = False
+
+        def init(self, path):
+            fs._ready.set()             # the kernel's INIT is answered
 
         def _get(self, path: str) -> RingWav:
             with fs._lock:

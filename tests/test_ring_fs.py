@@ -1,5 +1,6 @@
 """ring_fs without a mount: ring leases, copy-aside on overwrite, and the
 virtual WAV's bytes against the real files WavWriter writes."""
+import os
 import wave
 from pathlib import Path
 
@@ -225,3 +226,52 @@ def test_a_mount_that_times_out_leaves_no_thread(tmp_path, monkeypatch):
     fs = RingFS(tmp_path / "mnt")
     assert fs.start(timeout=0.1) is False
     assert not fs._thread.is_alive()
+
+
+def test_inherited_fuse_fd_reads_systemd_fd_names(monkeypatch):
+    from wspr_recorder.ring_fs import inherited_fuse_fd
+    r, w = os.pipe()                     # a free fd stands in for /dev/fuse
+    try:
+        names = ["other"] * (r - 3) + ["ringfs"]
+        monkeypatch.setenv("LISTEN_PID", str(os.getpid()))
+        monkeypatch.setenv("LISTEN_FDS", str(len(names)))
+        monkeypatch.setenv("LISTEN_FDNAMES", ":".join(names))
+        os.set_inheritable(r, True)
+        assert inherited_fuse_fd() == r
+        assert not os.get_inheritable(r)
+        monkeypatch.setenv("LISTEN_PID", str(os.getpid() + 1))   # not for us
+        assert inherited_fuse_fd() is None
+        monkeypatch.setenv("LISTEN_PID", str(os.getpid()))
+        monkeypatch.setenv("LISTEN_FDNAMES", ":".join(["other"] * len(names)))
+        assert inherited_fuse_fd() is None
+    finally:
+        os.close(r)
+        os.close(w)
+
+
+@pytest.mark.parametrize("answers_init", [True, False])
+def test_inherited_fd_is_up_only_once_init_is_answered(tmp_path, monkeypatch,
+                                                      answers_init):
+    """With an fd from the unit the mount already exists, so start() waits for
+    libfuse to answer INIT, serves "/dev/fd/N", and never tries to unmount."""
+    import time
+    import types
+    from wspr_recorder import ring_fs as rf
+    seen = {}
+
+    def fake_fuse(ops, target, **kw):
+        seen["target"] = target
+        if answers_init:
+            ops.init("/")
+        time.sleep(0.3)
+
+    fake = types.SimpleNamespace(Operations=object, FuseOSError=OSError,
+                                 FUSE=fake_fuse)
+    monkeypatch.setattr(rf, "_load_mfusepy", lambda: fake)
+    monkeypatch.setattr(rf.subprocess, "run",
+                        lambda *a, **k: pytest.fail("must not run fusermount3"))
+    fs = RingFS(tmp_path / "mnt", fuse_fd=7)
+    assert fs.start(timeout=0.2) is answers_init
+    assert seen["target"] == "/dev/fd/7"
+    assert not (tmp_path / "mnt").exists()     # the unit made the mount, not us
+    fs.stop()

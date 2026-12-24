@@ -2855,7 +2855,7 @@ Examples:
     # SIGHUP handlers when it starts and RingFS.start puts ours back.
     ring_fs = None
     if os.environ.get("WSPR_RING_FS", "") == "1":
-        from .ring_fs import RingFS
+        from .ring_fs import RingFS, inherited_fuse_fd
         # Default outside the trees that cleanup and status tools walk
         # (B3-dev review): systemd's RuntimeDirectory= when the unit sets
         # one ($RUNTIME_DIRECTORY), else <output_dir>/.ringfs.
@@ -2863,7 +2863,9 @@ Examples:
         mnt = os.environ.get("WSPR_RING_FS_DIR") or (
             str(Path(rt) / "ringfs") if rt else
             str(Path(config.recorder.output_dir) / ".ringfs"))
-        candidate = RingFS(Path(mnt))
+        # An fd from the unit (ring_fs_mount, as root) is served as is: the
+        # recorder then needs no privilege to mount.
+        candidate = RingFS(Path(mnt), fuse_fd=inherited_fuse_fd())
         if candidate.start():
             ring_fs = candidate
     recorder.ring_fs = ring_fs
