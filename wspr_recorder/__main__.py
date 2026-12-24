@@ -513,7 +513,35 @@ class WsprRecorder:
                 # this AFTER acquiring the slot is the whole point —
                 # only ONE process per slot holds the 86 MB float32
                 # copy at a time across the host.
-                if request.samples is None and request.extract is not None:
+                ring_fs = getattr(self.wav_writer, "ring_fs", None)
+                if (ring_fs is not None and request.samples is None
+                        and request.ring is not None):
+                    # ring_fs: hold the window in place; nothing is copied.
+                    lease = request.ring.lease(request.ring_offset,
+                                               request.ring_samples)
+                    if lease is None:
+                        request.extract = None
+                        logger.warning(
+                            "%s: deferred %ds slice no longer resident — "
+                            "skipping cycle", request.band_name,
+                            request.period_seconds,
+                        )
+                        DECODE_HEALTH.record_drop(
+                            band=request.band_name,
+                            period_s=request.period_seconds,
+                            cycle_start=request.start_wallclock.timestamp(),
+                            detail="deferred slice was evicted from the ring "
+                                   "before its host-wide decode slot came free",
+                        )
+                        return
+                    request.lease = lease
+                    request.gaps = request.ring.gaps_in(
+                        request.ring_offset, request.ring_samples)
+                    request.end_rtp_timestamp = (
+                        request.start_rtp_timestamp + lease.n) & 0xFFFFFFFF
+                    request.extract = None
+                    request.ring = None
+                elif request.samples is None and request.extract is not None:
                     extracted = request.extract()
                     if extracted is None:
                         # Slide-follow window is no longer resident in the ring
@@ -575,6 +603,20 @@ class WsprRecorder:
 
                 self._run_decoders_for(request, wav_path)
         finally:
+            # ring_fs: the decoders are done with the virtual WAV (or never
+            # got it): drop it and release the ring window.
+            if request.ring_name:
+                ring_fs = getattr(self.wav_writer, "ring_fs", None)
+                if ring_fs is not None:
+                    ring_fs.remove(request.ring_name)
+                if request.sidecar_path is not None:
+                    try:
+                        request.sidecar_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if request.lease is not None:
+                request.lease.release()
+                request.lease = None
             # Release the per-period 5.76 MB (W2/F2) or 14.4 MB (F5/F15/F30)
             # NumPy slice copy + decoder-subprocess C buffers back to the OS.
             # Without this glibc keeps freed pages in its arena and RSS
@@ -1066,7 +1108,7 @@ class WsprRecorder:
         cfg = self._wallclock_guard_cfg
         if cfg is None or request.start_wallclock is None:
             return
-        n = len(request.samples) if request.samples is not None else 0
+        n = request.n_samples
         if n == 0:
             return
         gap_samples = sum(g.duration_samples for g in request.gaps)
@@ -1786,6 +1828,9 @@ class WsprRecorder:
         # What the backlog has actually cost: decodes killed by their timeout,
         # decodes that outran their cycle, and cycles never decoded at all.
         status["decode_health"] = DECODE_HEALTH.summary()
+        _rfs = getattr(self.wav_writer, "ring_fs", None) if self.wav_writer else None
+        if _rfs is not None:
+            status["ring_fs"] = _rfs.to_dict()
         status["impulse_noise"] = IMPULSES.summary()
         if self._memprofile:
             current, peak = tracemalloc.get_traced_memory()
@@ -2292,6 +2337,16 @@ class WsprRecorder:
         # silent, and never blame the wrong knob (2026-09-10).
         level, verdict = self.spot_sink.startup_verdict()
         getattr(logger, level)(verdict)
+        ring_fs = getattr(self, "ring_fs", None)
+        if ring_fs is not None:
+            if self.spot_sink.enabled:
+                # Only the in-process decoders read period WAVs here, so
+                # they can be served from the ring (ring_fs.py).
+                self.wav_writer.ring_fs = ring_fs
+            else:
+                logger.warning(
+                    "ring_fs: mounted but the spot sink is off (an external "
+                    "decoder reads the band directories); writing real WAVs")
         if self.spot_sink.enabled:
             # Persist the callsign-hash table to disk so the (call,
             # hash) mappings learned from <call> announcements survive
@@ -2788,7 +2843,20 @@ Examples:
     
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
-    
+
+    # ring_fs (opt-in): serve period WAVs from the ring buffers.  Mounted
+    # here, on the main thread, because libfuse replaces the SIGINT/SIGTERM/
+    # SIGHUP handlers when it starts and RingFS.start puts ours back.
+    ring_fs = None
+    if os.environ.get("WSPR_RING_FS", "") == "1":
+        from .ring_fs import RingFS
+        mnt = os.environ.get("WSPR_RING_FS_DIR") or str(
+            Path(config.recorder.output_dir) / ".ringfs")
+        candidate = RingFS(Path(mnt))
+        if candidate.start():
+            ring_fs = candidate
+    recorder.ring_fs = ring_fs
+
     # Run
     try:
         asyncio.run(recorder.run())
@@ -2799,6 +2867,9 @@ Examples:
     except Exception as e:
         logger.error(f"Fatal error: {e}", exc_info=True)
         return 1
+    finally:
+        if ring_fs is not None:
+            ring_fs.stop()
 
 
 if __name__ == "__main__":

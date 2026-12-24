@@ -13,6 +13,7 @@ level.
 """
 
 import logging
+import threading
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -33,6 +34,38 @@ class MinuteMark:
     wallclock: datetime         # UTC wall clock for the start of this minute
     rtp_timestamp: int          # 32-bit RTP timestamp for the start of this minute
     gaps: List[GapEvent] = field(default_factory=list)
+
+
+class RingLease:
+    """A window of a ring held for a reader that streams it in place.
+
+    The ring keeps writing; just before it overwrites samples of a held
+    window that the reader may not have read yet, it copies them into
+    ``spill`` (allocated on first need).  Overwrites always go oldest
+    first, so the copied part is a prefix: ``[start, evicted_upto)``.
+    """
+
+    __slots__ = ("ring", "start", "n", "spill", "evicted_upto", "released")
+
+    def __init__(self, ring: "RingBuffer", start: int, n: int):
+        self.ring = ring
+        self.start = start
+        self.n = n
+        self.spill: Optional[np.ndarray] = None
+        self.evicted_upto = start
+        self.released = False
+
+    @property
+    def spilled(self) -> int:
+        """Samples of this window copied aside because the ring overwrote them."""
+        return self.evicted_upto - self.start
+
+    def read(self, i0: int, i1: int) -> np.ndarray:
+        """Samples ``[i0, i1)`` of the window (relative), as a copy."""
+        return self.ring._read_lease(self, i0, i1)
+
+    def release(self) -> None:
+        self.ring.release(self)
 
 
 class RingBuffer:
@@ -79,6 +112,11 @@ class RingBuffer:
         # Bounded deque of completed minute marks
         self._minute_marks: deque[MinuteMark] = deque(maxlen=capacity_minutes)
 
+        # Windows held for in-place readers (ring_fs).  Writes take the
+        # lock only while a lease exists, so a ring with none pays nothing.
+        self._lease_lock = threading.Lock()
+        self._leases: List[RingLease] = []
+
     @property
     def current_minute_sample_count(self) -> int:
         """Samples written in the current (incomplete) minute."""
@@ -120,6 +158,14 @@ class RingBuffer:
             samples = np.clip(np.rint(samples * np.float32(32768.0)),
                               -32768.0, 32767.0).astype(np.int16)
 
+        if self._leases:
+            with self._lease_lock:
+                self._spill_before_overwrite(n)
+                self._write_raw(samples, n)
+            return
+        self._write_raw(samples, n)
+
+    def _write_raw(self, samples: np.ndarray, n: int) -> None:
         end_pos = self._write_pos + n
         if end_pos <= self._capacity:
             # No wrap
@@ -167,7 +213,13 @@ class RingBuffer:
         lets in-place recovery match v3 bash wsprdaemon-client's
         zero-cycle-loss behavior.
         """
-        self._samples.fill(0.0)
+        if self._leases:
+            with self._lease_lock:
+                # Every held window loses its ring data: copy all of it.
+                self._spill_before_overwrite(self._capacity)
+                self._samples.fill(0.0)
+        else:
+            self._samples.fill(0.0)
         self._write_pos = 0
         self._absolute_sample_count = 0
         self._current_minute_start_pos = 0
@@ -319,6 +371,102 @@ class RingBuffer:
                     ))
         return samples, gaps
 
+    # -- in-place readers (ring_fs) ----------------------------------------
+
+    def lease(self, start_offset: int, n_samples: int) -> Optional[RingLease]:
+        """Hold ``[start_offset, start_offset + n_samples)`` for an in-place
+        reader instead of copying it.  None when the window is not fully
+        resident (same rule as ``extract_by_offset``)."""
+        if n_samples <= 0:
+            return None
+        # One second of margin at the old end: the ingest thread may be
+        # mid-write without the lock (no lease existed when it looked), and
+        # one write is a packet of a few hundred samples.
+        margin = self._sample_rate
+        with self._lease_lock:
+            oldest_resident = max(0, self._absolute_sample_count - self._capacity)
+            if self._absolute_sample_count >= self._capacity:
+                oldest_resident += margin
+            if (start_offset < oldest_resident
+                    or start_offset + n_samples > self._absolute_sample_count):
+                return None
+            lease = RingLease(self, start_offset, n_samples)
+            self._leases.append(lease)
+        return lease
+
+    def release(self, lease: RingLease) -> None:
+        with self._lease_lock:
+            if not lease.released:
+                lease.released = True
+                try:
+                    self._leases.remove(lease)
+                except ValueError:
+                    pass
+                lease.spill = None
+
+    def gaps_in(self, start_offset: int, n_samples: int) -> List[GapEvent]:
+        """Gap events inside the window, rebased to its start (no samples copied)."""
+        end_offset = start_offset + n_samples
+        gaps: List[GapEvent] = []
+        sources: List[Tuple[int, List[GapEvent]]] = [
+            (m.absolute_sample_index, m.gaps) for m in self._minute_marks
+        ]
+        cur_base = self._absolute_sample_count - self._current_minute_sample_count
+        sources.append((cur_base, self._current_minute_gaps))
+        for base, gap_list in sources:
+            for gap in gap_list:
+                abs_pos = base + gap.position_samples
+                if start_offset <= abs_pos < end_offset:
+                    gaps.append(GapEvent(
+                        position_samples=abs_pos - start_offset,
+                        duration_samples=gap.duration_samples,
+                        rtp_sequence_before=gap.rtp_sequence_before,
+                        rtp_sequence_after=gap.rtp_sequence_after,
+                        timestamp_utc=gap.timestamp_utc,
+                    ))
+        return gaps
+
+    def _spill_before_overwrite(self, n: int) -> None:
+        """Called under the lease lock before ``n`` samples are written:
+        copy aside any held samples those writes will overwrite."""
+        oldest = self._absolute_sample_count - self._capacity
+        lo, hi = oldest, oldest + min(n, self._capacity)
+        for lease in self._leases:
+            a = max(lo, lease.evicted_upto)
+            b = min(hi, lease.start + lease.n)
+            if a >= b:
+                continue
+            if lease.spill is None:
+                lease.spill = np.empty(lease.n, dtype=self._dtype)
+            self._copy_abs(a, b, lease.spill[a - lease.start:b - lease.start])
+            lease.evicted_upto = b
+
+    def _copy_abs(self, a: int, b: int, out: np.ndarray) -> None:
+        """Copy resident absolute samples ``[a, b)`` into ``out``."""
+        p = a % self._capacity
+        k = b - a
+        first = min(k, self._capacity - p)
+        out[:first] = self._samples[p:p + first]
+        if first < k:
+            out[first:k] = self._samples[:k - first]
+
+    def _read_lease(self, lease: RingLease, i0: int, i1: int) -> np.ndarray:
+        i0 = max(0, i0)
+        i1 = min(lease.n, i1)
+        out = np.empty(max(0, i1 - i0), dtype=self._dtype)
+        if i1 <= i0:
+            return out
+        with self._lease_lock:
+            if lease.released:
+                raise ValueError("lease released")
+            a, b = lease.start + i0, lease.start + i1
+            cut = min(max(lease.evicted_upto, a), b)
+            if cut > a:
+                out[:cut - a] = lease.spill[a - lease.start:cut - lease.start]
+            if b > cut:
+                self._copy_abs(cut, b, out[cut - a:])
+        return out
+
     def to_dict(self) -> dict:
         """Status summary for IPC/JSON."""
         return {
@@ -329,4 +477,5 @@ class RingBuffer:
             "write_pos": self._write_pos,
             "memory_bytes": self._samples.nbytes,
             "dtype": str(self._samples.dtype),
+            "leases": len(self._leases),
         }
