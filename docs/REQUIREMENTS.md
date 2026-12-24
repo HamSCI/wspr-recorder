@@ -115,8 +115,10 @@ audit consumers (`smd verifier`, `smd watch wspr`).
   not the TOML; each layer SHALL no-op when its prerequisites are absent so the
   recorder always runs.
 - `WSP-C-006` `[CODE]` ✅ Each band's ring buffer SHALL be sized
-  `max_period_seconds(modes) + 120 s` so a band pays memory only for its
-  configured modes (11 MB W2-only … 92 MB with F30).
+  `ring_capacity_seconds(modes)`: its longest period plus 600 s when that
+  period defers its slice to the host-wide decode slot (F15, W15, F30), else
+  plus 120 s, so a band pays memory only for its configured modes (11 MB
+  W2-only … 115 MB with F30).
 - `WSP-C-007` `[CODE]` ✅ The shared sink (`/var/lib/sigmond/sink.db`) SHALL be
   the single source of truth for upload completeness; the upload-wake socket is
   a stateless hint that never carries identity or count.

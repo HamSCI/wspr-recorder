@@ -51,6 +51,33 @@ class GapEvent:
 # kHz × 4 bytes), per band, per instance — modest given 86 MB rings.
 RING_HEADROOM_SECONDS = int(os.environ.get("WSPR_RING_HEADROOM_SECONDS", "600"))
 
+# Headroom for a band that never defers a slice (Michael, 2026-12-24).  Such a
+# band extracts every slice at its boundary, so it needs only the original
+# 120 s: the W2 cycle that straddles an F5 boundary (minutes 4-5, harvested at
+# minute 6) stays whole in the ring.  The 600 s above belongs to the bands
+# whose longest period takes the deferred path; on B4 and AC1SN that is 2
+# bands of 17, and the other 15 saved ~23 MB each.
+SHORT_RING_HEADROOM_SECONDS = 120
+
+
+def defer_slice_min_period() -> int:
+    """The shortest decode period whose slice waits for the host-wide decode
+    slot (host_slot.py) instead of being copied at the boundary."""
+    return int(os.environ.get("WSPR_DEFER_SLICE_MIN_PERIOD", "900"))
+
+
+def ring_capacity_seconds(modes) -> int:
+    """A band's ring: its longest decode period, plus 600 s if that period
+    defers its slice, else 120 s.  WSPR_RING_HEADROOM_SECONDS moves only the
+    deferred headroom."""
+    longest = max_period_seconds(modes)
+    if longest >= defer_slice_min_period():
+        headroom = int(os.environ.get("WSPR_RING_HEADROOM_SECONDS",
+                                      str(RING_HEADROOM_SECONDS)))
+    else:
+        headroom = SHORT_RING_HEADROOM_SECONDS
+    return longest + headroom
+
 
 # Timing-authority tier ranks (FIRST-PRINCIPLES §2).  Higher = better
 # RTP→UTC authority.  The GPSDO/RTP-ruler integrity alarm fires when the
@@ -336,13 +363,11 @@ class BandRecorder:
         self.max_gap_samples = self.sample_rate * 2
 
         # Ring buffer (lazy import to avoid circular dependency).
-        # Capacity = longest decode period + 120 s headroom. The +120 s
-        # guarantees the W2 cycle that straddles the longest period's
-        # boundary (e.g. the W2 at minute 6 that needs minutes 4-5, one
-        # tick after F5 fires at minute 5) remains fully in the ring,
-        # with margin against late callbacks or future refactors.
+        # Capacity = longest decode period + headroom: 600 s for a band whose
+        # longest period defers its slice to the host-wide decode slot, 120 s
+        # for the rest (ring_capacity_seconds).
         from .ring_buffer import RingBuffer
-        capacity = max_period_seconds(self._decode_modes) + RING_HEADROOM_SECONDS
+        capacity = ring_capacity_seconds(self._decode_modes)
         self._ring = RingBuffer(
             capacity_seconds=capacity,
             sample_rate=sample_rate,
@@ -825,7 +850,7 @@ class BandRecorder:
                 # (host_slot.py).  The offset is LOCKED here, so the deferred
                 # extract pulls the same slide-pinned window; it returns None
                 # (consumer skips) if the window has since been evicted.
-                if period_sec >= int(os.environ.get('WSPR_DEFER_SLICE_MIN_PERIOD', '900')):
+                if period_sec >= defer_slice_min_period():
                     _ring = self._ring
                     _so, _ns, _wc, _rtp = start_off, n_samples, start_wallclock, start_rtp
                     def _extract(_ring=_ring, _s=_so, _n=_ns, _wc=_wc, _rtp=_rtp):
@@ -979,7 +1004,7 @@ class BandRecorder:
         self.sync_strategy.reset()
 
         from .ring_buffer import RingBuffer
-        capacity = max_period_seconds(self._decode_modes) + RING_HEADROOM_SECONDS
+        capacity = ring_capacity_seconds(self._decode_modes)
         self._ring = RingBuffer(
             capacity_seconds=capacity,
             sample_rate=self.sample_rate,

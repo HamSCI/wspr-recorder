@@ -17,7 +17,7 @@ wspr-recorder daemon (one per radiod)
   │
   ├── BandRecorder (one per SSRC / band)
   │     ├─ SyncStrategy (RTP / Clock / Fallback) — finds first minute boundary
-  │     ├─ RingBuffer (float32, size = max_period + 120 s)
+  │     ├─ RingBuffer (float32, size = max_period + 120 s, or + 600 s with F15/W15/F30)
   │     └─ _on_minute_boundary: for each completing period, extract_slice
   │          → DecodeRequest → on_period_complete callback
   │
@@ -161,7 +161,8 @@ overlapping cadences (W2+F2 share one 120 s WAV) dispatch a single
 ### `ring_buffer.py` — `RingBuffer`
 
 `np.float32` circular buffer sized per-band from
-`capacity = max_period_seconds(modes) + 120`. Tracks
+`ring_capacity_seconds(modes)`: the longest period plus 600 s if that
+period defers its slice (F15, W15, F30; `host_slot.py`), else plus 120 s. Tracks
 `MinuteMark(position, wall_start, rtp_start)` per minute. Writes
 happen in the `MultiStream` callback thread; `extract_slice()` copies
 data into a new array before handing to the WAV-write pool, so no
@@ -302,8 +303,10 @@ Socket mode 0660.
 - **Sample-count minute boundaries.** 720 000 samples @ 12 kHz.
   After the initial sync, boundaries are triggered by ring
   accumulation — no further wall-clock consultation.
-- **Per-band ring sizing.** `max_period + 120 s`. The +120 s
-  headroom covers the W2 cycle that straddles an odd F-cycle boundary
+- **Per-band ring sizing.** `max_period + 120 s`, or `+ 600 s` when the
+  longest period defers its slice to the host-wide decode slot (F15, W15,
+  F30; `host_slot.py`), so that slice can wait its turn and still find its
+  samples.  The +120 s headroom covers the W2 cycle that straddles an odd F-cycle boundary
   (e.g. W2 over minutes 4–5 completes at minute 6, one tick after F5
   fires at minute 5). Exercised by `test_w2_straddles_f5_boundary`.
 - **Standard ka9q-python stream infrastructure.** Same `MultiStream`

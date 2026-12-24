@@ -92,9 +92,10 @@ defaults every band to `["W2"]`.
 | `frequency` | string | — | Required. Formats: `"14095600"` (Hz), `"14m095600"` (MHz), `"474k200"` (kHz), or scientific. See `parse_frequency` in [config.py](../wspr_recorder/config.py). |
 | `modes` | string[] | `["W2"]` | Subset of `W2`, `F2`, `F5`, `F15`, `F30`, `W15` (WSPR-15, decoded by `wsprd -m` from the F15 slice). See [decode_mode.py](../wspr_recorder/decode_mode.py) for cadence. |
 
-Ring capacity for that band = longest configured period + 120 s. A
-`[W2]`-only HF band uses ≈ 11 MB; `[W2,F2,F5,F15,F30]` on 2200 m /
-630 m uses ≈ 92 MB per band. See [ARCHITECTURE.md](ARCHITECTURE.md)
+Ring capacity for that band = longest configured period + 120 s, or + 600 s
+when that period is F15, W15 or F30 (their slices wait for a host-wide decode
+slot). A `[W2]`-only HF band uses ≈ 11 MB; `[W2,F2,F5,F15,F30]` on 2200 m /
+630 m uses ≈ 115 MB per band. See [ARCHITECTURE.md](ARCHITECTURE.md)
 for the sizing rationale.
 
 Known band names (`WSPR_BANDS` in [config.py](../wspr_recorder/config.py))
