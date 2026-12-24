@@ -9,6 +9,16 @@ import pytest
 from wspr_recorder.carrier_archive import CarrierArchive, base_call, call_filter
 from wspr_recorder.config import CarrierArchiveConfig, load_config
 
+
+@pytest.fixture(autouse=True)
+def _disk_not_full(monkeypatch):
+    """Filing stops once the archive's file system reaches its hard limit
+    (95 %).  These tests are about names and filing, not the host's disk: on
+    a devbox at 99 % (2026-12-24) every one filed nothing.  Tests of the
+    limit itself pass their own disk_used_pct (test_carrier_archive_fix1)."""
+    monkeypatch.setitem(CarrierArchive.__init__.__kwdefaults__, "disk_used_pct",
+                        lambda path: 10.0)
+
 WHEN = datetime(2026, 11, 23, 14, 8, tzinfo=timezone.utc)
 
 BASE = """
