@@ -113,7 +113,10 @@ class RingBuffer:
         self._minute_marks: deque[MinuteMark] = deque(maxlen=capacity_minutes)
 
         # Windows held for in-place readers (ring_fs).  Writes take the
-        # lock only while a lease exists, so a ring with none pays nothing.
+        # lock only while a lease exists.  With ring_fs serving, each period
+        # is leased as it completes, so in practice some lease is nearly
+        # always held and every write takes the lock (uncontended, cheap);
+        # only a ring without ring_fs skips it.
         self._lease_lock = threading.Lock()
         self._leases: List[RingLease] = []
 
