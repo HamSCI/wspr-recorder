@@ -381,12 +381,13 @@ class RingBuffer:
             return None
         # One second of margin at the old end: the ingest thread may be
         # mid-write without the lock (no lease existed when it looked), and
-        # one write is a packet of a few hundred samples.
+        # one write is a packet of a few hundred samples.  The margin counts
+        # from the first wrap on, including the write that is about to make
+        # it (B3-dev review): before that, nothing is overwritten.
         margin = self._sample_rate
         with self._lease_lock:
-            oldest_resident = max(0, self._absolute_sample_count - self._capacity)
-            if self._absolute_sample_count >= self._capacity:
-                oldest_resident += margin
+            oldest_resident = max(
+                0, self._absolute_sample_count + margin - self._capacity)
             if (start_offset < oldest_resident
                     or start_offset + n_samples > self._absolute_sample_count):
                 return None
@@ -437,6 +438,9 @@ class RingBuffer:
             if a >= b:
                 continue
             if lease.spill is None:
+                # np.empty, not np.zeros: its pages are committed only as the
+                # overwritten prefix is copied in, so a short spill of an F30
+                # window costs its own size, not the 86 MB of the window.
                 lease.spill = np.empty(lease.n, dtype=self._dtype)
             self._copy_abs(a, b, lease.spill[a - lease.start:b - lease.start])
             lease.evicted_upto = b

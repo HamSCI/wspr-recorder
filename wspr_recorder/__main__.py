@@ -2856,8 +2856,13 @@ Examples:
     ring_fs = None
     if os.environ.get("WSPR_RING_FS", "") == "1":
         from .ring_fs import RingFS
-        mnt = os.environ.get("WSPR_RING_FS_DIR") or str(
-            Path(config.recorder.output_dir) / ".ringfs")
+        # Default outside the trees that cleanup and status tools walk
+        # (B3-dev review): systemd's RuntimeDirectory= when the unit sets
+        # one ($RUNTIME_DIRECTORY), else <output_dir>/.ringfs.
+        rt = (os.environ.get("RUNTIME_DIRECTORY") or "").split(":")[0]
+        mnt = os.environ.get("WSPR_RING_FS_DIR") or (
+            str(Path(rt) / "ringfs") if rt else
+            str(Path(config.recorder.output_dir) / ".ringfs"))
         candidate = RingFS(Path(mnt))
         if candidate.start():
             ring_fs = candidate

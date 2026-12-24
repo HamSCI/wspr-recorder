@@ -19,6 +19,7 @@ decode never sees overwritten audio.  Unlinking the file, or the
 recorder's own cleanup, releases the lease.
 
 Opt-in: ``WSPR_RING_FS=1`` (mount point ``WSPR_RING_FS_DIR``, default
+``$RUNTIME_DIRECTORY/ringfs`` when the unit sets ``RuntimeDirectory=``, else
 ``<output_dir>/.ringfs``).  Needs libfuse3 and the ``mfusepy`` binding;
 an unprivileged service also needs fusermount3 to work (setuid), which
 ``NoNewPrivileges=yes`` prevents.  When the mount cannot be made the
@@ -183,7 +184,7 @@ class RingFS:
     def mounted(self) -> bool:
         return os.path.ismount(self.mountpoint)
 
-    def start(self, timeout: float = 5.0) -> bool:
+    def start(self, timeout: float = 20.0) -> bool:
         """Mount and serve.  Must be called from the main thread: libfuse
         installs SIGINT/SIGTERM/SIGHUP handlers when it starts, and this
         puts Python's back afterwards.  Returns False (logged) on failure."""
@@ -229,12 +230,26 @@ class RingFS:
                 except (ValueError, OSError):
                     pass
         if not self.mounted:
+            # A slow mount may still come up after we give up: take it down
+            # and end the FUSE thread, or it would outlive this RingFS with
+            # nobody to stop it (B3-dev review, 2026-12-24).
+            self._abandon()
             logger.warning("ring_fs: mount at %s failed (%s); writing real WAVs",
                            self.mountpoint, self._error or "timed out")
             return False
         logger.info("ring_fs: serving period WAVs from the ring at %s",
                     self.mountpoint)
         return True
+
+    def _abandon(self) -> None:
+        """Unmount (lazily) whatever the FUSE thread mounted and wait for it."""
+        try:
+            subprocess.run(["fusermount3", "-u", "-z", str(self.mountpoint)],
+                           capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.warning("ring_fs: could not unmount %s: %s", self.mountpoint, e)
+        if self._thread is not None:
+            self._thread.join(timeout=10)
 
     def stop(self) -> None:
         if self.mounted:

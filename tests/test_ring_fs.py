@@ -86,6 +86,15 @@ def test_lease_refuses_what_is_not_resident(pcm):
     assert ring.lease(oldest + 2 * SR, SR) is not None
 
 
+def test_margin_applies_at_the_first_wrap(pcm):
+    """Half a second before the ring first wraps, the next unlocked write
+    may already overwrite offset 0, so a lease there is refused."""
+    ring = RingBuffer(120, SR, dtype=np.int16)
+    _fill(ring, pcm[:120 * SR - SR // 2])
+    assert ring.lease(0, 10 * SR) is None
+    assert ring.lease(2 * SR, 10 * SR) is not None
+
+
 def test_released_lease_raises(pcm):
     ring = RingBuffer(180, SR, dtype=np.int16)
     _fill(ring, pcm)
@@ -202,3 +211,17 @@ def test_without_ring_fs_serving_nothing_is_leased_early(monkeypatch):
         sync_strategy=FakeSync(sample_rate=1200))
     feed_minutes(rec, 2, 1200)
     assert results and all(r.lease is None for r in results)
+
+
+def test_a_mount_that_times_out_leaves_no_thread(tmp_path, monkeypatch):
+    """B3-dev review: a mount slower than start()'s wait must not leave the
+    FUSE thread (and a late mount) behind with nobody to stop it."""
+    import time
+    import types
+    from wspr_recorder import ring_fs as rf
+    fake = types.SimpleNamespace(Operations=object, FuseOSError=OSError,
+                                 FUSE=lambda *a, **k: time.sleep(0.5))
+    monkeypatch.setattr(rf, "_load_mfusepy", lambda: fake)
+    fs = RingFS(tmp_path / "mnt")
+    assert fs.start(timeout=0.1) is False
+    assert not fs._thread.is_alive()
