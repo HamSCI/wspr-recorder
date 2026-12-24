@@ -157,3 +157,48 @@ def test_ringfs_publish_and_remove_release_the_lease(pcm, tmp_path):
     assert ring.to_dict()["leases"] == 1
     fs.remove("20260101T000000Z_x.wav")
     assert ring.to_dict()["leases"] == 0 and lease.released
+
+
+def test_deferred_period_is_leased_when_it_completes(monkeypatch):
+    """With ring_fs serving, a period is leased as it completes, so a decode
+    that waits for its host-wide slot longer than the ring holds still reads
+    the right audio (the ring copies aside what it overwrites)."""
+    from wspr_recorder import band_recorder as br
+    from wspr_recorder.decode_mode import DecodeMode
+    from tests.test_band_recorder_ring import FakeSync, feed_minutes
+    monkeypatch.setattr(br, "RING_FS_REQUESTED", True)
+    monkeypatch.setattr(br, "RING_FS_LEASE_EARLY", True)
+    results = []
+    rate = 1200
+    rec = br.BandRecorder(
+        ssrc=1, frequency_hz=14095600, band_name="20", sample_rate=rate,
+        decode_modes=[DecodeMode.W2], on_period_complete=results.append,
+        sync_strategy=FakeSync(sample_rate=rate))
+    feed_minutes(rec, 2, rate, value=0.25)
+    req = [r for r in results if DecodeMode.W2 in r.modes][0]
+    assert req.samples is None and req.lease is not None
+    assert req.lease.n == req.ring_samples
+    expected = req.lease.read(0, req.lease.n).copy()
+    # The decode is late: the ring (12 min here) wraps over the whole window.
+    feed_minutes(rec, 13, rate, value=-0.5, first_rtp=0,
+                 total_delivered_start=2 * 60 * rate)
+    assert req.lease.spilled == req.lease.n
+    np.testing.assert_array_equal(req.lease.read(0, req.lease.n), expected)
+    for r in results:
+        if r.lease is not None:
+            r.lease.release()
+
+
+def test_without_ring_fs_serving_nothing_is_leased_early(monkeypatch):
+    from wspr_recorder import band_recorder as br
+    from wspr_recorder.decode_mode import DecodeMode
+    from tests.test_band_recorder_ring import FakeSync, feed_minutes
+    monkeypatch.setattr(br, "RING_FS_REQUESTED", True)
+    monkeypatch.setattr(br, "RING_FS_LEASE_EARLY", False)
+    results = []
+    rec = br.BandRecorder(
+        ssrc=1, frequency_hz=14095600, band_name="20", sample_rate=1200,
+        decode_modes=[DecodeMode.W2], on_period_complete=results.append,
+        sync_strategy=FakeSync(sample_rate=1200))
+    feed_minutes(rec, 2, 1200)
+    assert results and all(r.lease is None for r in results)

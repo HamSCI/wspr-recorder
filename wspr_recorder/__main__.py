@@ -499,6 +499,8 @@ class WsprRecorder:
         top-of-hour F30 boundary.
         """
         if not self.wav_writer:
+            if request.lease is not None:
+                request.lease.release()
             return
         from .host_slot import host_wide_slot, slot_for_period
         slot_info = slot_for_period(request.period_seconds)
@@ -517,8 +519,10 @@ class WsprRecorder:
                 if (ring_fs is not None and request.samples is None
                         and request.ring is not None):
                     # ring_fs: hold the window in place; nothing is copied.
-                    lease = request.ring.lease(request.ring_offset,
-                                               request.ring_samples)
+                    # Normally leased when the period completed (band_recorder
+                    # RING_FS_LEASE_EARLY); leased here only if that failed.
+                    lease = request.lease or request.ring.lease(
+                        request.ring_offset, request.ring_samples)
                     if lease is None:
                         request.extract = None
                         logger.warning(
@@ -2343,6 +2347,8 @@ class WsprRecorder:
                 # Only the in-process decoders read period WAVs here, so
                 # they can be served from the ring (ring_fs.py).
                 self.wav_writer.ring_fs = ring_fs
+                from . import band_recorder as _br
+                _br.RING_FS_LEASE_EARLY = True
             else:
                 logger.warning(
                     "ring_fs: mounted but the spot sink is off (an external "

@@ -54,6 +54,11 @@ RING_HEADROOM_SECONDS = int(os.environ.get("WSPR_RING_HEADROOM_SECONDS", "600"))
 # every period takes the deferred path (no eager copy), whatever
 # WSPR_DEFER_SLICE_MIN_PERIOD says.
 RING_FS_REQUESTED = os.environ.get("WSPR_RING_FS", "") == "1"
+# Set by the recorder once ring_fs is mounted and serving the decoders: each
+# deferred period is then leased the moment it completes, so the ring holds
+# it (copying aside only what it overwrites) however long the decode waits
+# for its host-wide slot.  Without it a slow queue evicts the window.
+RING_FS_LEASE_EARLY = False
 
 # Headroom for a band that never defers a slice (Michael, 2026-12-24).  Such a
 # band extracts every slice at its boundary, so it needs only the original
@@ -895,6 +900,8 @@ class BandRecorder:
                         ring=_ring,
                         ring_offset=_so,
                         ring_samples=_ns,
+                        lease=(_ring.lease(_so, _ns) if RING_FS_LEASE_EARLY
+                               else None),
                     )
                     self.stats.periods_emitted += 1
                     logger.info(
@@ -953,7 +960,15 @@ class BandRecorder:
         """Hand a finished slot to the decode pipeline (thread pool if set)."""
         if self.on_period_complete:
             if self.executor:
-                self.executor.submit(self.on_period_complete, request)
+                try:
+                    self.executor.submit(self.on_period_complete, request)
+                except RuntimeError:
+                    # Pool shut down: the request never runs, so its ring
+                    # window must not stay held.
+                    if request.lease is not None:
+                        request.lease.release()
+                        request.lease = None
+                    raise
             else:
                 self.on_period_complete(request)
 
