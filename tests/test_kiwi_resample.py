@@ -97,3 +97,23 @@ def test_matches_the_direct_kernel(rate):
     got = np.concatenate([r.process(c) for c in chunks])
     assert len(got) == len(want)
     assert np.max(np.abs(got - want)) < 1e-6
+
+
+def test_rounding_at_the_lookahead_limit_does_not_wedge_the_channel():
+    # Found live on KPH3 (2026-12-25 and -26): with absolute positions near
+    # 1e9, the ceil() that counts this call's outputs can round so the last
+    # position lands exactly on the look-ahead limit.  Its taps then index one
+    # past the window view ("index 512 is out of bounds for axis 0 with size
+    # 512"), and because state is saved only on success every later frame
+    # failed the same way, wedging the band until a restart.  This is one such
+    # state, found by search.
+    r = StreamResampler(12000.5)
+    r._buf = np.zeros(31, np.float32)
+    r._base = 10**9
+    r._pos = 1000000125.9832916
+    produced = [len(r.process(np.zeros(512, np.float32))) for _ in range(5)]
+    # The state sits 401 output positions short of the limit, the 402nd
+    # rounding onto it: that one waits for the next frame.
+    assert produced[0] == 401
+    # After that the output clock tracks the input: 512 in at 12000.5 Hz.
+    assert abs(sum(produced[1:]) - 4 * 512 * 12000 / 12000.5) <= 2

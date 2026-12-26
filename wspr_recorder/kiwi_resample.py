@@ -78,6 +78,14 @@ class StreamResampler:
         if n:
             # Positions stay float64: they are absolute sample indices.
             p = self._pos + self._step * np.arange(n)
+            # Rounding in the ceil() above can put the last position a hair
+            # past the look-ahead limit; drop it, or the tap index runs off
+            # the buffer and, since state is only saved on success, every
+            # later frame fails the same way.
+            if p[-1] >= limit:
+                p = p[p < limit]
+                n = len(p)
+        if n:
             ip = np.floor(p).astype(np.int64)
             ph = (p - ip) * _PHASES
             k = np.minimum(ph.astype(np.int64), _PHASES - 1)
