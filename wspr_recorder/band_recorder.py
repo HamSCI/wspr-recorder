@@ -15,7 +15,7 @@ import time
 import numpy as np
 
 from dataclasses import dataclass, field
-from typing import Optional, Callable, List, Tuple
+from typing import Any, Optional, Callable, List, Tuple
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
@@ -50,6 +50,15 @@ class GapEvent:
 # 6 min worst case.  Cost is ~24 MB extra per F30 ring (480 s × 12
 # kHz × 4 bytes), per band, per instance — modest given 86 MB rings.
 RING_HEADROOM_SECONDS = int(os.environ.get("WSPR_RING_HEADROOM_SECONDS", "600"))
+# ring_fs (WSPR_RING_FS=1): every slice is served in place from the ring, so
+# every period takes the deferred path (no eager copy), whatever
+# WSPR_DEFER_SLICE_MIN_PERIOD says.
+RING_FS_REQUESTED = os.environ.get("WSPR_RING_FS", "") == "1"
+# Set by the recorder once ring_fs is mounted and serving the decoders: each
+# deferred period is then leased the moment it completes, so the ring holds
+# it (copying aside only what it overwrites) however long the decode waits
+# for its host-wide slot.  Without it a slow queue evicts the window.
+RING_FS_LEASE_EARLY = False
 
 # Headroom for a band that never defers a slice (Michael, 2026-12-24).  Such a
 # band extracts every slice at its boundary, so it needs only the original
@@ -122,6 +131,23 @@ class DecodeRequest:
     # (samples, gaps, start_wallclock, start_rtp_timestamp); the worker
     # then writes those fields back onto the request before continuing.
     extract: Optional[Callable[[], Tuple[np.ndarray, List[GapEvent], datetime, int]]] = None
+    # ring_fs: the deferred window's ring and position, so the worker can
+    # lease it in place instead of calling ``extract``.  ``lease`` is the
+    # RingLease once taken; ``ring_name`` the virtual WAV's name.
+    ring: Optional[Any] = None
+    ring_offset: int = 0
+    ring_samples: int = 0
+    lease: Optional[Any] = None
+    ring_name: str = ""
+    sidecar_path: Optional[Any] = None
+
+    @property
+    def n_samples(self) -> int:
+        if self.samples is not None:
+            return len(self.samples)
+        if self.lease is not None:
+            return self.lease.n
+        return 0
 
 
 PeriodCompleteCallback = Callable[[DecodeRequest], None]
@@ -850,7 +876,7 @@ class BandRecorder:
                 # (host_slot.py).  The offset is LOCKED here, so the deferred
                 # extract pulls the same slide-pinned window; it returns None
                 # (consumer skips) if the window has since been evicted.
-                if period_sec >= defer_slice_min_period():
+                if RING_FS_REQUESTED or period_sec >= defer_slice_min_period():
                     _ring = self._ring
                     _so, _ns, _wc, _rtp = start_off, n_samples, start_wallclock, start_rtp
                     def _extract(_ring=_ring, _s=_so, _n=_ns, _wc=_wc, _rtp=_rtp):
@@ -871,6 +897,11 @@ class BandRecorder:
                         end_rtp_timestamp=end_rtp,
                         rx_source=self.rx_source,
                         extract=_extract,
+                        ring=_ring,
+                        ring_offset=_so,
+                        ring_samples=_ns,
+                        lease=(_ring.lease(_so, _ns) if RING_FS_LEASE_EARLY
+                               else None),
                     )
                     self.stats.periods_emitted += 1
                     logger.info(
@@ -929,7 +960,15 @@ class BandRecorder:
         """Hand a finished slot to the decode pipeline (thread pool if set)."""
         if self.on_period_complete:
             if self.executor:
-                self.executor.submit(self.on_period_complete, request)
+                try:
+                    self.executor.submit(self.on_period_complete, request)
+                except RuntimeError:
+                    # Pool shut down: the request never runs, so its ring
+                    # window must not stay held.
+                    if request.lease is not None:
+                        request.lease.release()
+                        request.lease = None
+                    raise
             else:
                 self.on_period_complete(request)
 

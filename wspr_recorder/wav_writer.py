@@ -229,6 +229,9 @@ class WavWriter:
         self.float_capable = float_capable
         self.host_clock_only = host_clock_only
         self._float_refused = False
+        # ring_fs.RingFS when period WAVs are served from the ring (set by
+        # the recorder once the mount is up); None writes real files.
+        self.ring_fs = None
         
         # Ensure output directory exists
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -438,6 +441,10 @@ class WavWriter:
             tmp_path = band_dir / f".{filename}.tmp"
             json_path = band_dir / f"{filename[:-4]}.json"
 
+            if request.lease is not None and self.ring_fs is not None:
+                return self._publish_ring_period(
+                    request, band_dir, filename, json_path)
+
             samples = request.samples
             # int16 ring (KiwiSDR): report the peak in float units like before.
             unit = 32768.0 if samples.dtype == np.int16 else 1.0
@@ -481,11 +488,65 @@ class WavWriter:
                     wav.writeframes(memoryview(int16_samples).cast('B'))
 
             tmp_path.rename(wav_path)
+            self._write_period_sidecar(request, filename, json_path, wav_path,
+                                       sample_format, peak, scale)
+            return wav_path
 
+        except Exception as e:
+            logger.error(f"Failed to write period WAV file: {e}")
+            if 'tmp_path' in locals() and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
+            return None
+
+    def _publish_ring_period(self, request: DecodeRequest, band_dir: Path,
+                             filename: str, json_path: Path) -> Path:
+        """ring_fs: publish the leased window as a virtual WAV (nothing is
+        copied or written but the small JSON sidecar).  Same bytes as the
+        real file would hold; see ring_fs.py."""
+        from .ring_fs import RingWav
+        lease = request.lease
+        dtype = lease.ring._dtype
+        unit = 32768.0 if dtype == np.int16 else 1.0
+        # One pass in 1-s chunks for the peak (the sidecar reports it; the
+        # int16 format scales by it).
+        peak_native = 0.0
+        step = self.sample_rate
+        for i in range(0, lease.n, step):
+            blk = lease.read(i, i + step)
+            if len(blk):
+                peak_native = max(peak_native, float(blk.max()), -float(blk.min()))
+        peak = peak_native / unit
+        sample_format = self._period_sample_format()
+        if sample_format == "float32":
+            scale = 1.0
+            wav = RingWav(lease, self.sample_rate, "float32", unit=unit)
+        else:
+            scale = 32767.0 / peak if peak > 0.0 else 1.0
+            wav = RingWav(lease, self.sample_rate, "int16", scale=scale / unit)
+        # Flat namespace: the source's slug keeps two radios on the same
+        # band apart; the name still starts with the timestamp the decoder
+        # symlink parses.
+        slug = source_slug(request.rx_source)
+        name = f"{filename[:-4]}_{slug}.wav" if slug else filename
+        wav_path = self.ring_fs.publish(name, wav)
+        request.ring_name = name
+        request.sidecar_path = json_path
+        self._write_period_sidecar(request, filename, json_path, wav_path,
+                                   sample_format, peak, scale, ring_fs=True)
+        return wav_path
+
+    def _write_period_sidecar(self, request: DecodeRequest, filename: str,
+                              json_path: Path, wav_path: Path,
+                              sample_format: str, peak: float, scale: float,
+                              ring_fs: bool = False) -> None:
+        if True:
             # Build metadata
             from datetime import timedelta
             total_gaps_filled = sum(g.duration_samples for g in request.gaps)
-            n_samples = len(request.samples)
+            n_samples = request.n_samples
             actual_samples = n_samples - total_gaps_filled
             completeness_pct = (actual_samples / n_samples * 100.0) if n_samples > 0 else 0.0
             end_time = request.start_wallclock + timedelta(seconds=request.period_seconds)
@@ -543,24 +604,17 @@ class WavWriter:
 
             if timing_dict:
                 sidecar["timing"] = timing_dict
+            if ring_fs:
+                sidecar["ring_fs"] = True
 
             with open(json_path, 'w') as f:
                 json.dump(sidecar, f, indent=2)
 
             logger.info(
-                f"Wrote {wav_path.name} ({n_samples} samples, "
+                f"{'Published' if ring_fs else 'Wrote'} {wav_path.name} "
+                f"({n_samples} samples, "
                 f"{request.period_seconds}s, {completeness_pct:.1f}% complete)"
             )
-            return wav_path
-
-        except Exception as e:
-            logger.error(f"Failed to write period WAV file: {e}")
-            if 'tmp_path' in locals() and tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except Exception:
-                    pass
-            return None
 
     def _write_wav(self, path: Path, samples: np.ndarray, sample_width: int) -> None:
         """
