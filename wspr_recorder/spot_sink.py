@@ -810,7 +810,7 @@ class CycleBatcher:
         on_cycle_dt=None,
     ):
         self._sink = sink
-        # Optional per-cycle hook (rx_label, avg_dt, n_spots) — the
+        # Optional per-cycle hook (rx_label, avg_dt, n_spots, dts=) — the
         # external-truth timing guard (timing_guard.py).  Called after the
         # cycle log line, before the uploader wake.
         self._on_cycle_dt = on_cycle_dt
@@ -1424,7 +1424,7 @@ class CycleBatcher:
         # the recorder before the uploader wake.
         if self._on_cycle_dt is not None:
             try:
-                self._on_cycle_dt(rx_label, avg_dt, n)
+                self._on_cycle_dt(rx_label, avg_dt, n, dts=_dts)
             except Exception:
                 logger.exception("on_cycle_dt guard callback failed")
         # Wake the in-process uploader.  No-op if no callback is

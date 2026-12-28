@@ -24,10 +24,11 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from statistics import median
+from typing import Optional, Sequence, Tuple
 
 # Env knobs (read once by from_env): WSPR_DT_GUARD_SEC (0 disables),
-# WSPR_DT_GUARD_MIN_SPOTS, WSPR_DT_GUARD_CYCLES.
+# WSPR_DT_GUARD_MIN_SPOTS, WSPR_DT_GUARD_CYCLES, WSPR_DT_GUARD_AGREE_SEC.
 
 
 @dataclass
@@ -44,6 +45,16 @@ class DtGuardConfig:
     # Consecutive offending cycles before firing (a one-off decode
     # oddity passes; a real anchor fault persists every cycle).
     cycles: int = 2
+    # A cycle's dt is the MEDIAN of its spots, and it counts only when a
+    # strict majority of spots lie within this distance of that median.
+    # ⛔ KPH3, 2026-12-28: WB6KAL on 630/2200 m began transmitting ~6.8 s
+    # late; with 2-3 spots per cycle the AVERAGE followed it to +2..+3 s and
+    # the guard re-anchored a healthy recorder three times (00:58, 01:54,
+    # 03:08Z), and once broke a strike run on a real -1.3 s drift.  The
+    # median ignores one rogue among three; the majority test makes a
+    # two-spot cycle that disagrees (-0.06 and +6.55) carry no evidence
+    # instead of reading as +3.25 s.
+    agree_sec: float = 0.5
 
     @classmethod
     def from_env(cls) -> Optional["DtGuardConfig"]:
@@ -62,8 +73,32 @@ class DtGuardConfig:
             cycles = int(os.environ.get("WSPR_DT_GUARD_CYCLES", "2"))
         except ValueError:
             cycles = 2
+        try:
+            agree = float(os.environ.get("WSPR_DT_GUARD_AGREE_SEC", "0.5"))
+        except ValueError:
+            agree = 0.5
         return cls(threshold_sec=threshold, min_spots=min_spots,
-                   cycles=max(1, cycles))
+                   cycles=max(1, cycles), agree_sec=max(0.0, agree))
+
+
+def cycle_dt_consensus(dts: Sequence[float],
+                       agree_sec: float) -> Optional[float]:
+    """The cycle's slot-anchor offset: the median spot dt, or None.
+
+    None when there are no spots, or when no strict majority of them lies
+    within ``agree_sec`` of the median: the spots disagree, so the cycle
+    says nothing about the anchor (one late transmitter among two spots is
+    not a timing fault).  A real anchor fault moves every spot together, so
+    they still agree and the median reports the offset.
+    """
+    vals = [float(d) for d in dts if d is not None]
+    if not vals:
+        return None
+    med = median(vals)
+    support = sum(1 for d in vals if abs(d - med) <= agree_sec)
+    if 2 * support <= len(vals):
+        return None
+    return med
 
 
 def dt_guard_evidence(

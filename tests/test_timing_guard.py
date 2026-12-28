@@ -387,3 +387,120 @@ def test_the_reason_is_recorded_where_it_regressed():
     # Whitespace-normalised: the explanation wraps across lines.
     body = " ".join(_restart_method_source().split())
     assert "worker thread" in body
+
+
+# ─── cycle dt consensus (median + majority) ──────────────────────────────
+#
+# ⛔ KPH3, 2026-12-28: WB6KAL began transmitting ~6.8 s late.  The cycle
+# AVERAGE followed it and the guard re-anchored a healthy recorder.  These
+# are that night's real spot dts.
+
+import logging  # noqa: E402
+
+from wspr_recorder.timing_guard import cycle_dt_consensus  # noqa: E402
+
+
+def test_consensus_no_spots_is_none():
+    assert cycle_dt_consensus([], 0.5) is None
+    assert cycle_dt_consensus([None, None], 0.5) is None
+
+
+def test_consensus_one_rogue_among_three_is_ignored():
+    # 03:08Z: KE7A -0.32, W7IUV -0.40, WB6KAL +6.89 (average +2.06)
+    assert cycle_dt_consensus([-0.32, -0.40, 6.89], 0.5) == -0.32
+
+
+def test_consensus_two_spots_that_disagree_carry_no_evidence():
+    # 01:54Z: NV4X -0.06, WB6KAL +6.55 (average and median +3.25)
+    assert cycle_dt_consensus([-0.06, 6.55], 0.5) is None
+
+
+def test_consensus_two_spots_that_agree_report_the_offset():
+    # A real anchor fault moves every spot together.
+    assert abs(cycle_dt_consensus([-2.0, -2.04], 0.5) - (-2.02)) < 1e-9
+
+
+def test_consensus_real_fault_with_a_rogue_still_reports_the_offset():
+    assert cycle_dt_consensus([-1.9, -2.0, -1.8, 6.9], 0.5) == -1.85
+
+
+def test_consensus_scattered_spots_carry_no_evidence():
+    assert cycle_dt_consensus([-3.0, 0.0, 3.0], 0.5) is None
+
+
+def test_consensus_large_healthy_population():
+    dts = [0.1, 0.2, -0.1, 0.3, 0.0, 6.8, 0.2, -0.2]
+    assert abs(cycle_dt_consensus(dts, 0.5) - 0.15) < 1e-9
+
+
+def test_from_env_agree(monkeypatch):
+    monkeypatch.delenv("WSPR_DT_GUARD_AGREE_SEC", raising=False)
+    assert DtGuardConfig.from_env().agree_sec == 0.5
+    monkeypatch.setenv("WSPR_DT_GUARD_AGREE_SEC", "0.8")
+    assert DtGuardConfig.from_env().agree_sec == 0.8
+    monkeypatch.setenv("WSPR_DT_GUARD_AGREE_SEC", "junk")
+    assert DtGuardConfig.from_env().agree_sec == 0.5
+
+
+class _Rec:
+    """Just enough WsprRecorder to drive _on_cycle_dt."""
+
+    def __init__(self, cfg):
+        from wspr_recorder.__main__ import WsprRecorder
+        self._dt_guard_cfg = cfg
+        self._dt_guard_strikes = {}
+        self.observed = []
+        self.fired = []
+        self._on_cycle_dt = WsprRecorder._on_cycle_dt.__get__(self)
+
+    def _dt_guard_observe(self, rx, dt, n, cfg, *, fired):
+        self.observed.append((dt, n, fired))
+        if fired:
+            self.fired.append(dt)
+        return None
+
+    def __getattr__(self, name):
+        # Anything the firing path touches past the log line is a no-op.
+        return lambda *a, **k: None
+
+
+def _kph3_cfg():
+    return DtGuardConfig(threshold_sec=1.25, min_spots=2, cycles=2)
+
+
+def test_rogue_transmitter_no_longer_fires_the_guard():
+    rec = _Rec(_kph3_cfg())
+    # 01:50 and 01:54Z on KPH3, as recorded
+    rec._on_cycle_dt("kiwisdr:Kiwi72", 3.38, 2, dts=[-0.10, 6.85])
+    rec._on_cycle_dt("kiwisdr:Kiwi72", 3.25, 2, dts=[-0.06, 6.55])
+    assert rec.fired == []
+    assert rec._dt_guard_strikes["kiwisdr:Kiwi72"] == 0
+
+
+def test_real_drift_still_fires_through_a_rogue_cycle():
+    rec = _Rec(_kph3_cfg())
+    rec._on_cycle_dt("kiwisdr:Kiwi72", -1.30, 2, dts=[-1.28, -1.32])
+    # a WB6KAL cycle in between: no evidence, must not clear the strike
+    rec._on_cycle_dt("kiwisdr:Kiwi72", 2.29, 2, dts=[-1.80, 6.40])
+    rec._on_cycle_dt("kiwisdr:Kiwi72", -1.34, 3, dts=[-1.30, -1.38, 6.6])
+    assert len(rec.fired) == 1
+    assert abs(rec.fired[0] - (-1.30)) < 1e-9
+
+
+def test_quiet_cycle_with_a_standing_strike_logs_without_error(caplog):
+    rec = _Rec(_kph3_cfg())
+    rec._on_cycle_dt("kiwisdr:Kiwi72", -1.6, 2, dts=[-1.6, -1.6])
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        # n below min_spots, strike still standing: used to format None
+        rec._on_cycle_dt("kiwisdr:Kiwi72", None, 0, dts=[])
+        rec._on_cycle_dt("kiwisdr:Kiwi72", -1.6, 1, dts=[-1.6])
+    assert rec._dt_guard_strikes["kiwisdr:Kiwi72"] == 1
+    assert not any("strike" in r.getMessage() for r in caplog.records)
+
+
+def test_hook_without_dts_uses_the_average():
+    rec = _Rec(_kph3_cfg())
+    rec._on_cycle_dt("rx", -1.9, 10)
+    rec._on_cycle_dt("rx", -1.8, 10)
+    assert len(rec.fired) == 1

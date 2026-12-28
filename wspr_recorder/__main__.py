@@ -40,7 +40,7 @@ from .callsign_db import CallsignDB
 from .spot_sink import SpotSink, CycleBatcher, resolve_reporter_identity
 from .noise import compute_noise, read_wav_mono_float, overload_delta
 from .timing_guard import (
-    DtGuardConfig, dt_guard_evidence, dt_guard_step,
+    DtGuardConfig, cycle_dt_consensus, dt_guard_evidence, dt_guard_step,
     WallClockGuardConfig, wallclock_guard_evidence, wallclock_guard_step,
 )
 from ka9q.recovery_ladder import RecoveryAction, RecoveryLadder
@@ -908,43 +908,51 @@ class WsprRecorder:
                     decoder_wav.name, exc,
                 )
 
-    def _on_cycle_dt(self, rx_source: str, avg_dt, n_spots: int) -> None:
+    def _on_cycle_dt(self, rx_source: str, avg_dt, n_spots: int,
+                     dts=None) -> None:
         """CycleBatcher flush hook: external-truth timing guard.
 
-        The per-cycle average decoder dt measures the slot anchor's offset
+        The cycle's median decoder dt measures the slot anchor's offset
         from true UTC (transmitters are UTC-aligned) — evidence no stale or
-        self-consistent radiod mapping can fool.  Two consecutive offending
+        self-consistent radiod mapping can fool.  The median, not the
+        average, so one rogue transmitter cannot move it, and only when the
+        spots agree (``cycle_dt_consensus``).  Two consecutive offending
         cycles ⇒ LOUD fault + re-anchor every band on that rx (see
         timing_guard.py for the full rationale + the 2026-07-16 incident).
         """
         cfg = self._dt_guard_cfg
         if cfg is None:
             return
+        cyc_dt = (cycle_dt_consensus(dts, cfg.agree_sec)
+                  if dts is not None else avg_dt)
         strikes, fire = dt_guard_step(
-            self._dt_guard_strikes.get(rx_source, 0), avg_dt, n_spots, cfg)
+            self._dt_guard_strikes.get(rx_source, 0), cyc_dt, n_spots, cfg)
         self._dt_guard_strikes[rx_source] = strikes
 
         # Record this cycle against the ladder BEFORE the non-firing return: a
         # clean cycle is what forecloses an escalation, so it has to be seen
         # even though it asks for nothing.
-        action = self._dt_guard_observe(rx_source, avg_dt, n_spots, cfg,
+        action = self._dt_guard_observe(rx_source, cyc_dt, n_spots, cfg,
                                         fired=fire)
 
         if not fire:
-            if strikes:
+            # Only a cycle that COUNTED can report a strike: a quiet or
+            # disagreeing cycle keeps the old strikes but has no dt to show
+            # (formatting None here raised a logging TypeError every time).
+            if strikes and cyc_dt is not None and n_spots >= cfg.min_spots:
                 logger.warning(
-                    "dt-guard rx=%s: cycle avg dt %+.2fs (n=%d) beyond "
+                    "dt-guard rx=%s: cycle median dt %+.2fs (n=%d) beyond "
                     "%.2fs [strike %d/%d]",
-                    rx_source, avg_dt, n_spots, cfg.threshold_sec,
+                    rx_source, cyc_dt, n_spots, cfg.threshold_sec,
                     strikes, cfg.cycles)
             return
         logger.error(
-            "TIMING FAULT rx=%s mode=wspr: cycle avg dt %+.2fs (n=%d) "
+            "TIMING FAULT rx=%s mode=wspr: cycle median dt %+.2fs (n=%d) "
             "beyond %.2fs for %d consecutive cycles — slot anchors are off "
             "true UTC (radiod mapping stepped or status feed stale); "
             "re-anchoring EVERY band on this rx off fresh channel_info; "
             "INVESTIGATE radiod (sample loss / output stalls)",
-            rx_source, avg_dt, n_spots, cfg.threshold_sec, cfg.cycles)
+            rx_source, cyc_dt, n_spots, cfg.threshold_sec, cfg.cycles)
 
         if action is RecoveryAction.RESTART_SELF:
             # ⛔ AC0G-ND, 2026-09-03.  Re-anchoring is the deepest repair this
