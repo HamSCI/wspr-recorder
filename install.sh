@@ -14,7 +14,7 @@
 #
 # Usage:
 #   sudo ./install.sh              # Install or upgrade
-#   sudo ./install.sh --uninstall  # Remove installation
+#   sudo ./install.sh --uninstall  # Remove the service and venv; keeps this checkout
 #
 
 set -e
@@ -362,8 +362,11 @@ uninstall() {
     rm -f /usr/local/bin/wspr-recorder
     rm -f /usr/local/bin/wspr-ctl
     
-    # Remove installation directory
-    rm -rf "$INSTALL_DIR"
+    # Remove what the installer built.  $INSTALL_DIR is also the source
+    # checkout this script runs from, with whatever local changes it holds,
+    # so only the venv goes.
+    rm -rf "$INSTALL_DIR/venv"
+    info "Source checkout left in place: $INSTALL_DIR"
     
     # Remove runtime directories
     rm -rf "$RUN_DIR"
