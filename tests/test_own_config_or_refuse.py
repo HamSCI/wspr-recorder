@@ -42,6 +42,12 @@ def test_the_instance_with_its_own_still_starts(etc):
     assert resolve("AC0G-S") == etc / "AC0G-S.toml"
 
 
+def test_an_old_spelling_of_the_name_finds_its_own_config(etc):
+    # A unit named AC0G=B4 before the file was AC0G-B4.toml: the same receiver.
+    own(etc, "AC0G-B4")
+    assert resolve("AC0G=B4") == etc / "AC0G-B4.toml"
+
+
 def test_a_station_with_only_the_shared_file_still_uses_it(etc):
     assert resolve("my-rx888") == config.DEFAULT_CONFIG_PATH
 

@@ -84,6 +84,14 @@ def resolve_config_path(
         per_instance = PER_INSTANCE_CONFIG_DIR / f"{instance}.toml"
         if per_instance.exists():
             return per_instance
+        # A unit may still carry the older spelling, AC0G=B4 for AC0G-B4.toml.
+        from ._reporter_id import to_key
+        try:
+            same_receiver = PER_INSTANCE_CONFIG_DIR / f"{to_key(instance)}.toml"
+        except ValueError:
+            same_receiver = per_instance
+        if same_receiver.exists():
+            return same_receiver
         # The shared file is for a station that never moved to per-instance
         # configs.  Where other instances have theirs, it holds somebody
         # else's settings: on SIGMA (2026-12-29) an instance without a config
