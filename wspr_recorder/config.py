@@ -30,6 +30,31 @@ DEFAULT_CONFIG_PATH = Path(
 PER_INSTANCE_CONFIG_DIR = Path("/etc/wspr-recorder")
 
 
+class NoOwnConfig(Exception):
+    """This instance has no config of its own on a station whose other
+    instances have theirs."""
+
+
+def _instances_with_own_config() -> list:
+    """The instances whose /etc/wspr-recorder/<instance>.toml carries an
+    [instance] block, by name."""
+    out = []
+    try:
+        files = sorted(PER_INSTANCE_CONFIG_DIR.glob("*.toml"))
+    except OSError:
+        return out
+    for f in files:
+        if f.name == DEFAULT_CONFIG_PATH.name:
+            continue
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        if any(line.strip().startswith("[instance]") for line in text.splitlines()):
+            out.append(f.stem)
+    return out
+
+
 def resolve_config_path(
     instance: Optional[str] = None,
     explicit_path: Optional[Path] = None,
@@ -45,7 +70,8 @@ def resolve_config_path(
       4. `/etc/wspr-recorder/config.toml` (legacy shared) — emits a
          DeprecationWarning when `instance` was given but the
          per-instance file does not exist (operator hasn't run
-         `sudo smd instance migrate` yet).
+         `sudo smd instance migrate` yet).  When other instances here do
+         have their own file, raises NoOwnConfig instead.
       5. `/etc/wspr-recorder/config.toml` (legacy shared) silently
          when no instance was given (pre-instance world).
     """
@@ -58,6 +84,28 @@ def resolve_config_path(
         per_instance = PER_INSTANCE_CONFIG_DIR / f"{instance}.toml"
         if per_instance.exists():
             return per_instance
+        # A unit may still carry the older spelling, AC0G=B4 for AC0G-B4.toml.
+        from ._reporter_id import to_key
+        try:
+            same_receiver = PER_INSTANCE_CONFIG_DIR / f"{to_key(instance)}.toml"
+        except ValueError:
+            same_receiver = per_instance
+        if same_receiver.exists():
+            return same_receiver
+        # The shared file is for a station that never moved to per-instance
+        # configs.  Where other instances have theirs, it holds somebody
+        # else's settings: on SIGMA (2026-12-29) an instance without a config
+        # recorded SIGMA's own radio a second time and uploaded it under
+        # another receiver's name.
+        others = _instances_with_own_config()
+        if others:
+            raise NoOwnConfig(
+                f"wspr-recorder@{instance} has no config of its own: {per_instance} "
+                f"is missing, while {', '.join(others)} on this station "
+                f"{'has one' if len(others) == 1 else 'have theirs'}. Create it, or "
+                f"stop this instance:  sudo systemctl disable --now "
+                f"'wspr-recorder@{instance}'"
+            )
         warnings.warn(
             f"per-instance config {per_instance} not found; falling "
             f"back to legacy shared config {DEFAULT_CONFIG_PATH}. "

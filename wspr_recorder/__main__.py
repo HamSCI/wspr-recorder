@@ -24,7 +24,7 @@ import numpy as np
 
 from .config import (
     Config, extract_reporter_id, freq_to_band_name, load_config,
-    resolve_config_path, placeholder_status_addresses,
+    NoOwnConfig, resolve_config_path, placeholder_status_addresses,
     RADIOD_STATUS_PLACEHOLDER,
 )
 from .receiver_manager import ReceiverManager, ChannelState, ChannelSink
@@ -2787,10 +2787,14 @@ Examples:
     # prefer per-instance config when --instance is given and the file
     # exists; fall back to legacy shared config with a deprecation
     # warning otherwise.  --config (-c) still wins over both.
-    resolved_config_path = resolve_config_path(
-        instance=args.instance,
-        explicit_path=Path(args.config) if args.config else None,
-    )
+    try:
+        resolved_config_path = resolve_config_path(
+            instance=args.instance,
+            explicit_path=Path(args.config) if args.config else None,
+        )
+    except NoOwnConfig as e:
+        logger.error("%s Exiting without restart (EX_CONFIG 78).", e)
+        return 78
 
     # Load configuration
     try:

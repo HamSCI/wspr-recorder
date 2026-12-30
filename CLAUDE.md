@@ -403,7 +403,11 @@ The systemd unit (`wspr-recorder@%i.service`) now passes `--instance %i`
 to the daemon.  `config.resolve_config_path()` prefers
 `/etc/wspr-recorder/<instance>.toml` when it exists; otherwise falls
 back to the legacy shared `/etc/wspr-recorder/config.toml` with a
-one-line `DeprecationWarning`.
+one-line `DeprecationWarning`.  It falls back only on a station where no
+instance has a config of its own.  Where another instance has one, the
+daemon logs which file is missing and exits 78, and systemd leaves it
+stopped: the shared file there belongs to somebody else (SIGMA,
+2026-12-29, uploaded its own radio as AC0G/B1B).
 
 For operators currently running radiod-keyed instance names
 (`wspr-recorder@my-rx888.service`), no action is required — the
