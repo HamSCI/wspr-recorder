@@ -277,6 +277,10 @@ class BandRecorder:
         tier_warmup_boundaries: Optional[int] = None,
         # Ring sample type = the radio's native type (int16 for KiwiSDR).
         ring_dtype=np.float32,
+        # Every mode this band may ever run (a KiwiSDR band schedule can
+        # change its modes, see set_modes): sizes the ring.  None = the
+        # decode_modes.
+        ring_modes: Optional[List[DecodeMode]] = None,
     ):
         self._ring_dtype = ring_dtype
         self.ssrc = ssrc
@@ -378,6 +382,11 @@ class BandRecorder:
         self._origin_step_faults = 0
 
         self._decode_modes = decode_modes or [DecodeMode.W2]
+        # The modes in force over time: [(from_epoch, modes)], sorted.  A
+        # slot is emitted for the modes in force at its start (set_modes).
+        self._mode_plan: List[Tuple[float, List[DecodeMode]]] = [
+            (float("-inf"), list(self._decode_modes))]
+        self._ring_modes = list(ring_modes or self._decode_modes)
         self.stats = BandRecorderStats()
 
         self._initialized = False
@@ -393,7 +402,7 @@ class BandRecorder:
         # longest period defers its slice to the host-wide decode slot, 120 s
         # for the rest (ring_capacity_seconds).
         from .ring_buffer import RingBuffer
-        capacity = ring_capacity_seconds(self._decode_modes)
+        capacity = ring_capacity_seconds(self._ring_modes)
         self._ring = RingBuffer(
             capacity_seconds=capacity,
             sample_rate=sample_rate,
@@ -837,9 +846,11 @@ class BandRecorder:
         # ahead of the recorded leading edge.
         sr = self.sample_rate
         leading_off = self._ring.absolute_sample_count
-        periods_to_emit = group_modes_by_period(self._decode_modes)
+        self._prune_mode_plan()
+        periods_to_emit = sorted({DECODE_MODE_PERIODS[m]
+                                  for _, ms in self._mode_plan for m in ms})
 
-        for period_sec, modes in periods_to_emit.items():
+        for period_sec in periods_to_emit:
             n_samples = period_sec * sr
             nxt = self._slot_next_utc.get(period_sec)
             tol_samples = round(self._first_slot_tol_sec * sr)
@@ -864,6 +875,13 @@ class BandRecorder:
                 if leading_off < start_off + n_samples:
                     # Slot's audio hasn't fully arrived yet.
                     break
+                modes = [m for m in self._modes_at(nxt)
+                         if DECODE_MODE_PERIODS[m] == period_sec]
+                if not modes:
+                    # No mode of this period is in force at this slot's
+                    # start (set_modes): nothing to emit.
+                    nxt += period_sec
+                    continue
                 if self._later_than_now(nxt, period_sec):
                     return
 
@@ -956,6 +974,61 @@ class BandRecorder:
             self._slot_next_utc[period_sec] = nxt
         return
 
+    # ---- modes that change over time (KiwiSDR band schedule) ----------
+
+    def set_modes(self, modes: List[DecodeMode], from_epoch: float) -> None:
+        """Run ``modes`` for every slot starting at or after ``from_epoch``.
+
+        A slot is emitted for the modes in force at its start, so the
+        caller picks ``from_epoch`` on a boundary that ends the stopping
+        modes' windows (kiwi_schedule.effective_boundary): a stopping mode
+        still gets its last window, and a starting long mode begins at its
+        own next window start, never a partial one.  Modes outside the
+        ring's ``ring_modes`` are refused: the ring is too short for them.
+        """
+        modes = list(modes)
+        too_long = [m for m in modes
+                    if DECODE_MODE_PERIODS[m] > max_period_seconds(self._ring_modes)]
+        if too_long:
+            raise ValueError(f"{self.band_name}: modes {[m.value for m in too_long]} "
+                             f"need a longer ring than ring_modes gives")
+        plan = [(t, ms) for t, ms in self._mode_plan if t < from_epoch]
+        plan.append((float(from_epoch), modes))
+        self._mode_plan = plan
+        logger.info("%s: modes %s from %s", self.band_name,
+                    [m.value for m in modes],
+                    datetime.fromtimestamp(from_epoch, tz=timezone.utc))
+
+    def _modes_at(self, t: float) -> List[DecodeMode]:
+        cur: List[DecodeMode] = []
+        for start, ms in self._mode_plan:
+            if start <= t:
+                cur = ms
+            else:
+                break
+        return cur
+
+    def current_modes(self) -> List[DecodeMode]:
+        """The modes in force now (status)."""
+        return self._modes_at(time.time())
+
+    def _prune_mode_plan(self) -> None:
+        """Drop plan entries that every period's next slot has passed, and
+        the slot cursor of a period no entry runs any more (it restarts
+        from the anchor if a later set_modes brings the period back)."""
+        while len(self._mode_plan) >= 2:
+            periods = {DECODE_MODE_PERIODS[m]
+                       for _, ms in self._mode_plan for m in ms}
+            nexts = [self._slot_next_utc[p] for p in periods
+                     if p in self._slot_next_utc]
+            if len(nexts) < len(periods) or self._mode_plan[1][0] > min(nexts):
+                break
+            self._mode_plan.pop(0)
+        periods = {DECODE_MODE_PERIODS[m] for _, ms in self._mode_plan for m in ms}
+        for p in list(self._slot_next_utc):
+            if p not in periods:
+                del self._slot_next_utc[p]
+
     def _dispatch_request(self, request: 'DecodeRequest') -> None:
         """Hand a finished slot to the decode pipeline (thread pool if set)."""
         if self.on_period_complete:
@@ -987,7 +1060,7 @@ class BandRecorder:
         stats["synced"] = self._synced
         stats["sync_strategy"] = self.sync_strategy.__class__.__name__
         stats["sync_tier"] = getattr(self.sync_strategy, 'tier', None)
-        stats["decode_modes"] = [m.value for m in self._decode_modes]
+        stats["decode_modes"] = [m.value for m in self.current_modes()]
         stats["minute_count"] = self._minute_count
         # GPSDO/RTP-ruler integrity alarm observability (tier-sourced).
         stats["timing_tier_active"] = self._last_tier_active
@@ -1043,7 +1116,7 @@ class BandRecorder:
         self.sync_strategy.reset()
 
         from .ring_buffer import RingBuffer
-        capacity = ring_capacity_seconds(self._decode_modes)
+        capacity = ring_capacity_seconds(self._ring_modes)
         self._ring = RingBuffer(
             capacity_seconds=capacity,
             sample_rate=self.sample_rate,
