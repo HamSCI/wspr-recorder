@@ -213,6 +213,9 @@ class ChannelSink:
     on_samples: Callable  # (samples: np.ndarray, quality: StreamQuality) -> None
     on_stream_dropped: Callable = lambda reason: None
     on_stream_restored: Callable = lambda info: None
+    # Finish the minute in progress with zeros (a gap); returns the samples
+    # padded.  Used by a KiwiSDR band whose channel is retuned away.
+    pad_to_minute_end: Callable = lambda: 0
 
 
 @dataclass

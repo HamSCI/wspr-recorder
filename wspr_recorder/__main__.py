@@ -443,6 +443,7 @@ class WsprRecorder:
             on_samples=on_samples,
             on_stream_dropped=on_stream_dropped,
             on_stream_restored=on_stream_restored,
+            pad_to_minute_end=recorder.pad_to_minute_end,
         )
     
     def _is_kiwi_source(self, source_key: str) -> bool:
