@@ -11,7 +11,10 @@ import logging
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
+
+if TYPE_CHECKING:
+    from .kiwi_schedule import KiwiSchedule
 
 from .decode_mode import VALID_MODE_STRINGS
 
@@ -309,6 +312,10 @@ class SourceConfig:
     # kiwisdr only: dB added to the noise row's levels (calibration against
     # wsprdaemon on the same Kiwi); 0.0 until measured.
     noise_offset_db: float = 0.0
+    # kiwisdr only: the band schedule ([[source.schedule]]); None means the
+    # fixed [[band]] list.  schedule_errors holds parse errors for validate().
+    schedule: Optional["KiwiSchedule"] = None
+    schedule_errors: List[str] = field(default_factory=list)
 
 
 def _derive_radiod_id(status_address: str) -> str:
@@ -651,12 +658,40 @@ class Config:
                 "or a [radiod] status_address"
             )
         for src in self.sources:
+            if src.kind != "kiwisdr" and src.schedule_errors:
+                errors.extend(f"source {src.key!r}: {e}"
+                              for e in src.schedule_errors)
             if src.kind == "kiwisdr":
+                errors.extend(f"source {src.key!r}: {e}"
+                              for e in src.schedule_errors)
+                band_freqs = {bc.frequency for bc in self.bands}
+                if src.schedule is not None:
+                    from . import kiwi_schedule
+                    if not kiwi_schedule.SCHEDULER_READY:
+                        errors.append(
+                            f"source {src.key!r}: band schedules are read "
+                            f"but not acted on yet in this version; remove "
+                            f"[[source.schedule]]")
+                    for e in src.schedule.entries:
+                        for f in e.freqs:
+                            if f not in band_freqs:
+                                errors.append(
+                                    f"source {src.key!r}: schedule entry "
+                                    f"{e.at!r} names {freq_to_band_name(f)} "
+                                    f"({f} Hz), which has no [[band]] block")
                 if src.channels <= 0:
                     errors.append(
                         f"source {src.key!r}: kiwisdr source needs channels "
                         f"(a positive integer)"
                     )
+                elif src.schedule is not None:
+                    if src.schedule.max_bands > src.channels:
+                        errors.append(
+                            f"source {src.key!r}: a schedule entry names "
+                            f"{src.schedule.max_bands} bands > "
+                            f"{src.channels} channels")
+                elif src.schedule_errors:
+                    pass
                 elif len(self.bands) > src.channels:
                     errors.append(
                         f"source {src.key!r}: {len(self.bands)} bands > "
@@ -820,6 +855,14 @@ def load_config(config_path: str) -> Config:
                     password=src_entry.get("password", ""),
                     noise_offset_db=float(src_entry.get("noise_offset_db", 0.0)),
                 ))
+                if "schedule" in src_entry:
+                    from .kiwi_schedule import parse_schedule
+                    sched, errs = parse_schedule(
+                        src_entry["schedule"],
+                        timezone=src_entry.get("timezone", ""),
+                        grid=src_entry.get("grid", ""))
+                    config.sources[-1].schedule = sched
+                    config.sources[-1].schedule_errors = errs
                 continue
             try:
                 addr = src_entry["status"]
@@ -836,6 +879,9 @@ def load_config(config_path: str) -> Config:
                 label=src_entry.get("label", ""),
                 port=src_entry.get("port", 5004),
             ))
+            if "schedule" in src_entry:
+                config.sources[-1].schedule_errors = [
+                    "schedule is for kiwisdr sources only"]
 
     # Parse timing section
     if "timing" in data:
