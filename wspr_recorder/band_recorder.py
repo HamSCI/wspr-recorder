@@ -555,6 +555,37 @@ class BandRecorder:
             self._harvest_ready_slots()
             self._take_resync_request()
 
+    def pad_to_minute_end(self) -> int:
+        """Finish the minute in progress with zeros, recorded as a gap.
+
+        For a stream that stops on purpose just before a minute boundary:
+        a KiwiSDR channel retuned to another band a few seconds before a
+        band-schedule change.  Padding lets the cycle that ends on that
+        boundary complete and be decoded instead of being lost.  Call it
+        once the boundary has passed, so the cycle is not refused as ending
+        in the future.  Returns the samples padded: 0 when not synced or
+        when no minute is in progress (the stream stopped on a boundary).
+        """
+        if not self._synced:
+            return 0
+        done = self._ring.current_minute_sample_count
+        if done == 0:                 # the stream stopped on a boundary
+            return 0
+        n = self._samples_per_minute - done
+        if n <= 0:
+            return 0
+        self.stats.gaps_detected += 1
+        self.stats.gaps_filled_samples += n
+        self._ring.record_gap(GapEvent(
+            position_samples=self._ring.current_minute_sample_count,
+            duration_samples=n,
+            rtp_sequence_before=0,
+            rtp_sequence_after=0,
+            timestamp_utc=datetime.now(timezone.utc).isoformat(),
+        ))
+        self._add_samples(np.zeros(n, dtype=np.float32), 0)
+        return n
+
     def _take_resync_request(self) -> bool:
         """Reset if a check asked for it; True when it did."""
         if not self._resync_requested:
