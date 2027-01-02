@@ -884,6 +884,9 @@ class CycleBatcher:
         # the cycle starting at ``epoch`` (a reconnected KiwiSDR channel
         # cannot produce the cycle it joined mid-way).
         self._producible_from: dict = {}
+        # {rx_source: {band: epoch}}: a band dropped only for cycles
+        # starting at or after epoch (a Kiwi band a schedule change stops).
+        self._unproducible_from: dict = {}
         self._stop = threading.Event()
         # Wake callback — invoked after every flush that committed
         # spots so an in-process uploader can pump immediately
@@ -979,6 +982,10 @@ class CycleBatcher:
         channel reconnected before a boundary produces from that boundary
         on, so the earlier cycle it missed must not wait for it.  None
         restores it for every cycle (the radiod path).
+
+        ``from_epoch`` with ``producible=False`` drops the band only for
+        cycles starting at or after that epoch: a KiwiSDR band a schedule
+        change stops still reports the cycle that ends on the change.
         """
         with self._lock:
             skipped = self._unproducible_bands.setdefault(rx_source, set())
@@ -989,9 +996,17 @@ class CycleBatcher:
                     bounds.pop(band, None)
                 else:
                     bounds[band] = float(from_epoch)
-            else:
+            elif from_epoch is None:
                 skipped.add(band)
                 bounds.pop(band, None)
+                self._unproducible_from.setdefault(rx_source, {}).pop(band, None)
+            else:
+                skipped.discard(band)
+                bounds.pop(band, None)
+                self._unproducible_from.setdefault(rx_source, {})[band] = \
+                    float(from_epoch)
+                return
+            self._unproducible_from.get(rx_source, {}).pop(band, None)
 
     def unproducible_bands(self, rx_source: str) -> set:
         """Bands radiod cannot produce for ``rx_source`` (a copy)."""
@@ -1039,8 +1054,11 @@ class CycleBatcher:
         expected: set = set()
         skipped = self._unproducible_bands.get(rx_source, ())
         bounds = self._producible_from.get(rx_source, {})
+        until = self._unproducible_from.get(rx_source, {})
         for band, periods in bands_for_source.items():
             if band in skipped or epoch_sec < bounds.get(band, epoch_sec):
+                continue
+            if band in until and epoch_sec >= until[band]:
                 continue
             for p in periods:
                 if p > 0 and epoch_sec % p == 0:

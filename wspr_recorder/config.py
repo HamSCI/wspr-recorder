@@ -672,7 +672,19 @@ class Config:
                             f"source {src.key!r}: band schedules are read "
                             f"but not acted on yet in this version; remove "
                             f"[[source.schedule]]")
+                    two_min = {"W2", "F2"}
                     for e in src.schedule.entries:
+                        for b in e.bands:
+                            eff = (b.modes if b.modes is not None else next(
+                                (bc.modes for bc in self.bands
+                                 if bc.frequency == b.freq_hz), ["W2"]))
+                            if not two_min & set(eff):
+                                errors.append(
+                                    f"source {src.key!r}: schedule entry "
+                                    f"{e.at!r}: {freq_to_band_name(b.freq_hz)} "
+                                    f"needs W2 or F2 among its modes (the "
+                                    f"upload batcher expects a scheduled "
+                                    f"band every 2-minute cycle)")
                         for f in e.freqs:
                             if f not in band_freqs:
                                 errors.append(

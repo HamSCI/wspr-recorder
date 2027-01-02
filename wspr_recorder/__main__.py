@@ -337,6 +337,13 @@ class WsprRecorder:
 
         band_config = self.config.get_band_config(channel_state.frequency_hz)
         decode_modes = [DecodeMode(m) for m in band_config.modes]
+        # A KiwiSDR band schedule may give the band other modes in some
+        # windows: size the ring for every one of them.
+        ring_modes = list(decode_modes)
+        for m in self._scheduled_modes(source_key).get(
+                channel_state.frequency_hz, ()):
+            if DecodeMode(m) not in ring_modes:
+                ring_modes.append(DecodeMode(m))
 
         if self._is_kiwi_source(source_key):
             # KiwiSDR audio is timed by this host's clock (Rob, spec
@@ -369,6 +376,7 @@ class WsprRecorder:
             sync_strategy=sync_strategy,
             rx_source=source_key,
             ring_dtype="int16" if self._is_kiwi_source(source_key) else "float32",
+            ring_modes=ring_modes,
         )
         self.band_recorders[(source_key, ssrc)] = recorder
 
@@ -444,8 +452,18 @@ class WsprRecorder:
             on_stream_dropped=on_stream_dropped,
             on_stream_restored=on_stream_restored,
             pad_to_minute_end=recorder.pad_to_minute_end,
+            set_modes=recorder.set_modes,
         )
     
+    def _scheduled_modes(self, source_key: str) -> dict:
+        """{freq: every mode a source's band schedule gives it}, or {}."""
+        for src in self.config.sources:
+            if src.key == source_key and src.schedule is not None:
+                from .kiwi_schedule import union_modes
+                return union_modes(src.schedule, {
+                    bc.frequency: bc.modes for bc in self.config.bands})
+        return {}
+
     def _is_kiwi_source(self, source_key: str) -> bool:
         """True when ``source_key`` names a ``kind = "kiwisdr"`` source.
 
@@ -2449,9 +2467,20 @@ class WsprRecorder:
                 if periods:
                     band_periods[bname] = periods
             if band_periods:
-                bands_by_source = {
-                    src.key: band_periods for src in self.config.sources
-                }
+                bands_by_source = {}
+                for src in self.config.sources:
+                    per = band_periods
+                    sched = self._scheduled_modes(src.key)
+                    if sched:
+                        # A schedule's per-window modes add periods.
+                        per = {b: list(ps) for b, ps in band_periods.items()}
+                        for f, modes in sched.items():
+                            ps = per.setdefault(freq_to_band_name(f), [])
+                            for m in modes:
+                                p = DECODE_MODE_PERIODS.get(DecodeMode(m))
+                                if p and p not in ps:
+                                    ps.append(p)
+                    bands_by_source[src.key] = per
                 self.cycle_batcher.set_bands_by_source(bands_by_source)
                 logger.info(
                     "cycle batcher: band-period pre-registration "

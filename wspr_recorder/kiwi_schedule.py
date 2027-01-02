@@ -44,7 +44,7 @@ from .decode_mode import DECODE_MODE_PERIODS, DecodeMode, VALID_MODE_STRINGS
 CYCLE_S = 120
 # False until KiwiSourceManager acts on schedules: config validation then
 # refuses a schedule rather than accept one that would be ignored.
-SCHEDULER_READY = False
+SCHEDULER_READY = True
 # How far back active_entry() looks for an entry that resolved on some day
 # (only matters where sun entries are skipped for days at a time).
 _LOOKBACK_DAYS = 7

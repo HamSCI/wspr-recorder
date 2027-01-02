@@ -258,9 +258,15 @@ def test_config_schedule_parses_and_lifts_band_limit():
     assert errors_of(KIWI.format(extra=SCHED)) == []
 
 
-def test_config_schedule_refused_until_scheduler_ready():
-    errs = load_config_from_text(KIWI.format(extra=SCHED)).validate()
+def test_config_schedule_refused_while_scheduler_not_ready():
+    with mock.patch.object(ks, "SCHEDULER_READY", False):
+        errs = load_config_from_text(KIWI.format(extra=SCHED)).validate()
     assert any("not acted on yet" in e for e in errs)
+
+
+def test_config_scheduled_band_needs_a_two_minute_mode():
+    extra = '[[source.schedule]]\nat = "00:00"\nbands = ["20,F15"]\n'
+    assert any("needs W2 or F2" in e for e in errors_of(KIWI.format(extra=extra)))
 
 
 def test_config_entry_over_channels():
