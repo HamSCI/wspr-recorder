@@ -911,6 +911,27 @@ class TestCycleBatcherUnproducibleBands(unittest.TestCase):
         finally:
             b.stop()
 
+    def test_band_dropped_only_from_the_cycle_a_schedule_stops_it(self):
+        """A Kiwi band a schedule change stops at 07:52 still reports the
+        07:50 cycle (it ends on the change); from 07:52 it is not waited
+        for.  Producible again clears it."""
+        from datetime import datetime, timezone
+        sink = _RecordingSink()
+        b = self._batcher(sink)
+        at = datetime(2026, 5, 12, 7, 52, tzinfo=timezone.utc).timestamp()
+        b.set_band_producible("radiod:A", "6", False, from_epoch=at)
+        try:
+            self.assertIn("6", b._expected_bands_for_cycle(
+                ("260512", "0750"), "radiod:A"))
+            self.assertNotIn("6", b._expected_bands_for_cycle(
+                ("260512", "0752"), "radiod:A"))
+            self.assertNotIn("6", b.unproducible_bands("radiod:A"))
+            b.set_band_producible("radiod:A", "6", True)
+            self.assertIn("6", b._expected_bands_for_cycle(
+                ("260512", "0754"), "radiod:A"))
+        finally:
+            b.stop()
+
     def test_band_rejoins_only_from_the_cycle_it_can_produce(self):
         """A band that comes back mid-way (a Kiwi channel reconnected
         before the 07:52 boundary) is producible from 07:52 on: the 07:50

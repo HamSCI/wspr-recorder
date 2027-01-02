@@ -57,7 +57,10 @@ import numpy as np
 
 from . import __version__
 from .config import Config, SourceConfig, freq_to_band_name
+from .decode_mode import DecodeMode
 from .kiwi_channel import KiwiChannel
+from .kiwi_schedule import (active_entry, active_modes, effective_boundary,
+                            next_change, schedule_zone, stopping_modes)
 from .kiwi_resample import StreamResampler
 from .kiwi_status import fetch_kiwi_status, status_int
 from .receiver_manager import ChannelSink, ChannelState
@@ -81,6 +84,13 @@ RECONNECT_LEAD_S = 10.0
 # A rejected password (badp=1) is retried this rarely: it is a config
 # fault, but the operator may fix the Kiwi's password without a restart.
 AUTH_RETRY_S = 3600
+# Band schedule: a channel moving to another band is retuned this long
+# before the boundary.  The arriving band's recorder syncs on that boundary
+# (its first audio comes before it); the audio still in flight on the old
+# frequency, up to ~latency, lands before the boundary and is discarded.
+# The leaving band's last seconds are padded (pad_to_minute_end): a WSPR or
+# FST4W-120 transmission ends ~111.6 s into the cycle, so they are silence.
+HANDOVER_LEAD_S = 3.0
 
 USER_AGENT = f"wspr-recorder_v{__version__}"
 
@@ -93,8 +103,12 @@ _BAD_RATE = "bad_rate"        # rate outside 11990..12010: retry next cycle
 _DROPPED = "dropped"          # lost after connecting: reconnect next cycle
 _AUTH_FAILED = "auth_failed"  # wrong password: retried every AUTH_RETRY_S
 _STOPPED = "stopped"
+_IDLE = "idle"                # not in the schedule's active entry
 
 _RETRY_STATES = (_REFUSED, _UNREACHABLE, _BAD_RATE, _DROPPED, _AUTH_FAILED)
+# Waiting for a channel the Kiwi has none of right now: a lower-priority
+# band may hand over its channel (band schedule, _rebalance).
+_WANTS_SLOT = (_REFUSED, _UNREACHABLE, _DROPPED)
 _AUTH_RETRY_CYCLES = max(1, AUTH_RETRY_S // CYCLE_S)
 
 
@@ -152,6 +166,9 @@ class _Band:
     opened_at: Optional[float] = None     # when the current attempt started
     producible: Optional[bool] = None
     detail: str = ""
+    active: bool = True                   # in the schedule's active entry
+    pad_due: Optional[float] = None       # pad the minute once past this
+    fed: bool = False                     # its recorder has had audio
 
 
 class _KiwiManagerState:
@@ -213,6 +230,17 @@ class KiwiSourceManager:
         self._stop_supervisor = threading.Event()   # the current supervisor's
         self._lock = threading.Lock()
         self._closed = False   # set by shutdown(): _open starts nothing
+        # Band schedule (kiwi_schedule); None = every band all the time.
+        self._schedule = source.schedule
+        self._sched_tz = (schedule_zone(self._schedule)
+                          if self._schedule is not None else None)
+        self._band_defaults = {bc.frequency: tuple(bc.modes)
+                               for bc in getattr(config, "bands", ())}
+        self._applied_idx: Optional[int] = None
+        self._applied_modes: Dict[int, tuple] = {}
+        self._active_order: List[int] = []     # priority order
+        self._pending: Optional[dict] = None
+        self._rebalanced_for: Optional[int] = None
 
     # ---- ReceiverManager surface ---------------------------------------
 
@@ -239,6 +267,13 @@ class KiwiSourceManager:
             self._bands[freq_hz] = _Band(
                 freq_hz=freq_hz, band_name=band_name, ssrc=freq_hz,
                 channel_state=cs, sink=self.sink_factory(freq_hz, cs))
+        if self._schedule is not None:
+            self._apply_initial_entry(now)
+            if not self._active_order:
+                # An empty window: nothing to open, nothing to wait for.
+                self.state.connected = True
+                self._log_counts()
+                return True
         for band in self._bands.values():
             if band.status == _STOPPED:   # a repeated connect() opens nothing twice
                 self._open(band)
@@ -316,6 +351,8 @@ class KiwiSourceManager:
         # Lock-free reads of per-band fields: each is a single attribute
         # read (atomic under the GIL); a momentarily stale answer is fine.
         now = self._clock()
+        if self._schedule is not None and not self._active_order:
+            return True                    # an empty window is healthy
         return any(
             b.status == _CONNECTED and b.last_audio_t is not None
             and now - b.last_audio_t < self._stall_timeout_s
@@ -356,7 +393,7 @@ class KiwiSourceManager:
             "host": self.source.host,
             "port": self.source.http_port,
             "channels_obtained": self.channels_obtained(),
-            "channels_wanted": len(self.config.frequencies),
+            "channels_wanted": self._channels_wanted(),
             "channel_count": len(self._bands),
             "active_channels": active,
             "channels": channels,
@@ -367,6 +404,7 @@ class KiwiSourceManager:
             # minute); never fetches here, so False until the first poll.
             "kiwi_gps_fix": (status_int(self._status_cache, "fixes_min")
                              or 0) > 0,
+            "schedule": self._schedule_status(now),
         }
 
     def record_samples(self, ssrc: int, count: int) -> None:
@@ -419,7 +457,12 @@ class KiwiSourceManager:
         now = self._clock()
         cycle = int(now // CYCLE_S)
 
+        if self._schedule is not None:
+            self._schedule_tick(now)
         bands = list(self._bands.values())
+        for band in bands:
+            if band.pad_due is not None and now >= band.pad_due:
+                self._pad(band)
         for band in bands:
             self._check_connecting(band, now)
         if self._streaming:
@@ -431,8 +474,13 @@ class KiwiSourceManager:
             if new_cycle:
                 self._cycle = cycle
                 self._log_pending_since = now
+        if self._schedule is not None:
+            self._rebalance(now)
         target = self._target_cycle(now)
+        pending = self._pending
         for band in bands:
+            if pending is not None and band.freq_hz not in pending["order"]:
+                continue         # leaving at the pending change: no retry
             with band.lock:
                 due = (band.status in _RETRY_STATES
                        and band.retry_cycle is not None
@@ -464,7 +512,7 @@ class KiwiSourceManager:
     def _log_counts(self) -> None:
         self._log_pending_since = None
         logger.info("%s: %d of %d channels obtained", self.source_key,
-                    self.channels_obtained(), len(self.config.frequencies))
+                    self.channels_obtained(), self._channels_wanted())
 
     def _check_connecting(self, band: _Band, now: float) -> None:
         """A channel that opened but never finished its handshake (no
@@ -634,6 +682,7 @@ class KiwiSourceManager:
             if len(out) == 0:
                 return
             q.total_samples_delivered += len(out)
+            band.fed = True
             band.sink.on_samples(out, q)
             if band.awaiting_producible:
                 # The recorder anchors this first audio on the next minute
@@ -645,6 +694,303 @@ class KiwiSourceManager:
     def _rate_of(self, band: _Band) -> float:
         rate = band.channel.sample_rate if band.channel is not None else None
         return float(rate) if rate else float(OUT_RATE)
+
+    # ---- band schedule -------------------------------------------------
+
+    def _channels_wanted(self) -> int:
+        if self._schedule is None:
+            return len(self.config.frequencies)
+        return len(self._active_order)
+
+    def _entry_plan(self, idx: Optional[int]):
+        """(priority order, {freq: modes}) of schedule entry ``idx``."""
+        if idx is None:
+            return [], {}
+        entry = self._schedule.entries[idx]
+        return list(entry.freqs), active_modes(entry, self._band_defaults)
+
+    def _set_modes(self, band: _Band, modes, from_epoch: float) -> None:
+        setter = getattr(band.sink, "set_modes", None)
+        if setter is None:
+            return
+        try:
+            setter([DecodeMode(m) for m in modes], from_epoch)
+        except Exception:  # noqa: BLE001
+            logger.exception("%s %s: set_modes failed", self.source_key,
+                             band.band_name)
+
+    def _apply_initial_entry(self, now: float) -> None:
+        """At connect: the entry in force now decides which bands open."""
+        ae = active_entry(self._schedule, now, self._sched_tz)
+        idx = ae[1] if ae else None
+        order, modes = self._entry_plan(idx)
+        self._applied_idx, self._applied_modes = idx, modes
+        self._active_order = order
+        self._pending = None
+        for f, band in self._bands.items():
+            with band.lock:
+                band.active = f in modes
+                if band.active:
+                    self._set_modes(band, modes[f], 0.0)
+                elif band.status == _STOPPED:
+                    band.status = _IDLE
+                    band.detail = "not in the schedule's active entry"
+                    self._set_producible(band, False)
+        logger.info("%s: schedule entry %s in force: %s", self.source_key,
+                    repr(self._schedule.entries[idx].at) if idx is not None
+                    else "(none)",
+                    " ".join(freq_to_band_name(f) for f in order) or "no bands")
+
+    def _schedule_tick(self, now: float) -> None:
+        p = self._pending
+        if p is None:
+            # The entry in force now (a change found late: at startup's
+            # edge, after a clock step), else the next one, taken up early
+            # enough to open channels reconnect_lead_s before its boundary.
+            ae = active_entry(self._schedule, now, self._sched_tz)
+            idx = ae[1] if ae else None
+            late = idx != self._applied_idx
+            if not late:
+                ae = next_change(self._schedule, now, self._sched_tz)
+                if ae is None:
+                    return
+                idx = ae[1]
+            order, modes = self._entry_plan(idx)
+            if order == self._active_order and modes == self._applied_modes:
+                if late:
+                    self._applied_idx = idx      # same bands, same modes
+                return
+            stop = stopping_modes(self._applied_modes, modes)
+            resolved = ae[0]
+            if late:
+                b = effective_boundary(
+                    max(resolved, now + HANDOVER_LEAD_S + 1.0), stop)
+            else:
+                b = effective_boundary(resolved, stop)
+                if now < b - self._reconnect_lead_s - 1.0:
+                    return                       # not yet
+            p = self._pending = {"idx": idx, "boundary": b, "order": order,
+                                 "modes": modes, "opened": False,
+                                 "handed": False, "retune_to": []}
+            old = self._active_order
+            logger.info(
+                "%s: schedule entry %s (at %s) takes effect at %s: %s",
+                self.source_key,
+                repr(self._schedule.entries[idx].at) if idx is not None
+                else "(none)",
+                time.strftime("%H:%MZ", time.gmtime(resolved)),
+                time.strftime("%H:%MZ", time.gmtime(b)),
+                " ".join([f"+{freq_to_band_name(f)}" for f in order
+                          if f not in old]
+                         + [f"-{freq_to_band_name(f)}" for f in old
+                            if f not in order]) or "modes only")
+        b = p["boundary"]
+        if not p["opened"] and now >= b - self._reconnect_lead_s:
+            p["opened"] = True
+            self._pre_open(p)
+        if not p["handed"] and now >= b - HANDOVER_LEAD_S:
+            p["handed"] = True
+            self._hand_over(p, now)
+        if p["handed"] and now >= b:
+            self._finish_change(p, now)
+            self._pending = None
+
+    def _pre_open(self, p: dict) -> None:
+        """At boundary - reconnect_lead_s: arriving bands no leaving
+        band's channel can be retuned to get new connections now, so their
+        first audio anchors on the boundary.  The highest-priority arriving
+        bands get the retunes: a slot we hold is surer than a new one."""
+        old, new = self._active_order, p["order"]
+        arriving = [f for f in new if f not in old]
+        donors = [f for f in old if f not in new
+                  and self._bands[f].status == _CONNECTED]
+        n_retune = min(len(arriving), len(donors))
+        p["retune_to"] = arriving[:n_retune]
+        for f in arriving[n_retune:]:
+            self._activate(self._bands[f], p)
+            self._open(self._bands[f])
+
+    def _activate(self, band: _Band, p: dict) -> None:
+        with band.lock:
+            band.active = True
+            band.retry_cycle = None
+            self._set_modes(band, p["modes"][band.freq_hz], p["boundary"])
+
+    def _hand_over(self, p: dict, now: float) -> None:
+        """At boundary - HANDOVER_LEAD_S: retune leaving bands' channels to
+        arriving bands, and set the new modes of bands that stay."""
+        old, new, b = self._active_order, p["order"], p["boundary"]
+        for f in new:
+            if f in old and tuple(p["modes"][f]) != tuple(self._applied_modes.get(f, ())):
+                with self._bands[f].lock:
+                    self._set_modes(self._bands[f], p["modes"][f], b)
+        receivers = [f for f in p["retune_to"]
+                     if self._bands[f].status in (_IDLE, _STOPPED)]
+        donors = [f for f in old if f not in new
+                  and self._bands[f].status == _CONNECTED]
+        for out_f, in_f in zip(donors, receivers):
+            self._activate(self._bands[in_f], p)
+            self._retune(self._bands[out_f], self._bands[in_f], b, now,
+                         leaving=True)
+        for in_f in receivers[len(donors):]:     # a donor dropped meanwhile
+            self._activate(self._bands[in_f], p)
+            self._open(self._bands[in_f])
+
+    def _retune(self, out: _Band, inn: _Band, boundary: float, now: float,
+                *, leaving: bool) -> bool:
+        """Move ``out``'s open channel to ``inn``: same Kiwi slot, new
+        frequency.  ``out`` stops receiving now and is padded at the
+        boundary.  ``leaving``: ``out`` left the schedule (idle); otherwise
+        it waits for a channel like a refused band.  False when the retune
+        failed and ``inn`` was opened afresh instead."""
+        first, second = sorted((out, inn), key=lambda x: x.freq_hz)
+        stale = None
+        with first.lock, second.lock:
+            ch = out.channel
+            if self._closed or ch is None or out.status != _CONNECTED:
+                ok = False
+            else:
+                out.generation += 1
+                out.channel = None
+                out.awaiting_producible = False
+                out.pad_due = boundary
+                out.retry_cycle = None
+                if leaving:
+                    out.status = _IDLE
+                    out.active = False
+                    out.detail = f"retuned to {inn.band_name}"
+                else:
+                    out.status = _REFUSED
+                    out.detail = f"gave its channel to {inn.band_name}"
+                    out.retry_cycle = int(boundary // CYCLE_S) + 1
+                inn.generation += 1
+                gen = inn.generation
+                ch.rebind(
+                    on_audio=lambda smp, t: self._on_audio(inn, gen, smp),
+                    on_state=lambda st, d: self._on_state(inn, gen, st, d))
+                ok = ch.retune(inn.freq_hz)
+                if ok:
+                    inn.channel = ch
+                    inn.status = _CONNECTED
+                    inn.detail = f"retuned from {out.band_name}"
+                    inn.retry_cycle = None
+                    inn.attempt_cycle = int(boundary // CYCLE_S)
+                    inn.opened_at = now
+                    inn.last_audio_t = now
+                    inn.resampler = StreamResampler(self._rate_of(inn))
+                    if inn.awaiting_restore:
+                        inn.awaiting_restore = False
+                        inn.sink.on_stream_restored(None)
+                    inn.awaiting_producible = True
+                    logger.info("%s: channel retuned %s -> %s for %s",
+                                self.source_key, out.band_name, inn.band_name,
+                                time.strftime("%H:%MZ", time.gmtime(boundary)))
+                else:
+                    stale = ch
+        if stale is not None:
+            stale.stop()
+        if not ok:
+            logger.warning("%s: retune %s -> %s failed; opening a channel "
+                           "for %s instead", self.source_key, out.band_name,
+                           inn.band_name, inn.band_name)
+            self._open(inn)
+        return ok
+
+    def _finish_change(self, p: dict, now: float) -> None:
+        """At the boundary: leaving bands close (if they still hold a
+        channel), are padded and stop counting from this boundary on."""
+        old, new, b = self._active_order, p["order"], p["boundary"]
+        for f in old:
+            if f in new:
+                continue
+            band = self._bands[f]
+            ch = None
+            with band.lock:
+                if band.status != _IDLE:
+                    ch = band.channel
+                    band.channel = None
+                    band.generation += 1
+                    band.status = _IDLE
+                    band.detail = "not in the schedule's active entry"
+                    band.retry_cycle = None
+                    band.awaiting_producible = False
+                band.active = False
+                band.pad_due = b
+            if ch is not None:
+                ch.stop()
+            self._pad(band)
+            with band.lock:
+                self._set_producible(band, False, from_epoch=b)
+        self._active_order = list(new)
+        self._applied_modes = dict(p["modes"])
+        self._applied_idx = p["idx"]
+        self._log_counts()
+
+    def _pad(self, band: _Band) -> None:
+        """Finish the band's minute in progress (its audio stopped on
+        purpose before the boundary) and mark its recorder stale."""
+        with band.lock:
+            if band.pad_due is None:
+                return
+            band.pad_due = None
+            band.awaiting_restore = band.fed
+            try:
+                n = band.sink.pad_to_minute_end()
+            except Exception:  # noqa: BLE001
+                logger.exception("%s %s: pad failed", self.source_key,
+                                 band.band_name)
+                return
+            if n:
+                logger.info("%s %s: last %.1f s of the cycle padded",
+                            self.source_key, band.band_name, n / OUT_RATE)
+
+    def _rebalance(self, now: float) -> None:
+        """Just before a cycle boundary: a higher-priority band waiting for
+        a channel takes the channel of the lowest-priority band that has
+        one (spec §4.5).  Web listeners are never touched: only our own
+        channels move.  Once per cycle."""
+        b = (int(now // CYCLE_S) + 1) * CYCLE_S
+        if now < b - HANDOVER_LEAD_S or self._rebalanced_for == b:
+            return
+        if self._pending is not None and self._pending["boundary"] == b:
+            return                      # the schedule change owns this boundary
+        self._rebalanced_for = b
+        order = self._active_order
+        rank = {f: i for i, f in enumerate(order)}
+        waiting = [f for f in order if self._bands[f].status in _WANTS_SLOT]
+        holding = [f for f in order if self._bands[f].status == _CONNECTED]
+        while waiting and holding and rank[waiting[0]] < rank[holding[-1]]:
+            hi, lo = waiting.pop(0), holding.pop()
+            logger.info("%s: %s waits for a channel; %s (lower priority) "
+                        "gives up its own", self.source_key,
+                        self._bands[hi].band_name, self._bands[lo].band_name)
+            self._retune(self._bands[lo], self._bands[hi], b, now,
+                         leaving=False)
+            with self._bands[lo].lock:
+                self._set_producible(self._bands[lo], False, from_epoch=b)
+
+    def _schedule_status(self, now: float) -> Optional[dict]:
+        if self._schedule is None:
+            return None
+        idx = self._applied_idx
+        nc = next_change(self._schedule, now, self._sched_tz)
+        by = lambda pred: [b.band_name for f, b in self._bands.items()
+                           if pred(f, b)]
+        return {
+            "entry": (self._schedule.entries[idx].at
+                      if idx is not None else None),
+            "entry_index": idx,
+            "timezone": self._schedule.timezone or "host",
+            "next_change_at": (time.strftime("%Y-%m-%dT%H:%MZ",
+                                             time.gmtime(nc[0]))
+                               if nc else None),
+            "pending_boundary": (time.strftime(
+                "%Y-%m-%dT%H:%MZ", time.gmtime(self._pending["boundary"]))
+                if self._pending else None),
+            "active": [freq_to_band_name(f) for f in self._active_order],
+            "idle": by(lambda f, b: not b.active),
+            "waiting": by(lambda f, b: b.active and b.status in _RETRY_STATES),
+        }
 
     def _set_producible(self, band: _Band, producible: bool,
                         from_epoch: Optional[float] = None) -> None:
