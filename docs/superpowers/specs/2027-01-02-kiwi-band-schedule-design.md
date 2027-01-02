@@ -96,7 +96,7 @@ Rules:
 - `bands = []` is allowed. It closes every channel for that window, as Ron's daytime LF
   receiver does.
 - Order in `bands` is priority (Rob, 2027-01-02): when the Kiwi gives fewer channels than the
-  entry asks for, the earlier bands get them (§4.5).
+  entry asks for, the earlier bands get them (§4.4).
 - `channels` must be at least the size of the largest entry, not the union. With no schedule,
   today's rule stands: all `[[band]]` entries must fit in `channels`.
 - `timezone` applies to `HH:MM` entries. The default is the host's local zone, as in WD
@@ -166,77 +166,64 @@ window ends. That needs a spare channel during the overlap, and on a full Kiwi t
 Delaying the whole change by up to 30 minutes is simpler and costs little on LF bands. Rob
 agreed, 2027-01-02.
 
-### 4.3 Channels follow slots, not bands
+### 4.3 The change itself (retune)
 
-This is the main change to kiwi_source.py. Today a `_Band` owns its `KiwiChannel`, its
-resampler and its sample counter (`KiwiStreamQuality`, the synthetic RTP timestamp). Split
-that:
+*(As built, parts 2 and 4. The first draft moved each channel's timing into a new "slot"
+object so the arriving band could inherit it. That was not needed: the recorder already
+syncs a band on the next minute boundary when its first audio comes before it, which is how
+today's reconnect avoids losing a cycle.)*
 
-- A `_Slot` is one open Kiwi connection. It owns the `KiwiChannel`, the `StreamResampler`, the
-  sample counter and the timing anchor (the sample-count to host-clock tie made at connect).
-- A `_Band` keeps its sink (BandRecorder), its noise state and its producible flag, and points
-  at a slot or at none.
+At a change with effective boundary B:
 
-BandRecorders are built for every band in the union at start. An idle one receives nothing
-and costs only its buffers.
+1. **B − 10 s** (`RECONNECT_LEAD_S`): arriving bands that no leaving band can hand a channel
+   to open new connections, exactly as a reconnect does today, and anchor on B. The
+   highest-priority arriving bands are kept for the retunes, because a slot we already hold
+   is surer than a new one.
+2. **B − 3 s** (`HANDOVER_LEAD_S`):
+   - Each leaving band that holds a channel hands it to an arriving band:
+     `KiwiChannel.rebind()` points the channel's callbacks at the arriving band and
+     `KiwiChannel.retune()` sends `SET mod=usb low_cut=1340 high_cut=1660 freq=…` on the same
+     connection, in the same Kiwi slot.
+   - The arriving band's recorder is reset if it ran before. Its first audio comes before B,
+     so it syncs on B and records that cycle whole.
+   - The old-frequency audio still in flight lands before B and is discarded by that sync.
+   - Bands that stay get their new modes from B (`BandRecorder.set_modes`) and no Kiwi
+     command, so their audio does not glitch.
+3. **B**:
+   - Leaving bands that still hold a channel close it, which gives the slot back to web
+     listeners.
+   - Every leaving band's minute is finished with zeros, recorded as a gap
+     (`BandRecorder.pad_to_minute_end`), so the cycle ending on B is decoded. A WSPR or
+     FST4W-120 transmission ends about 111.6 s into its cycle, so the padded 3 s are silence.
+   - The upload batcher stops expecting the band for cycles from B on
+     (`set_band_producible(False, from_epoch=B)`). It still waits for the cycle that ends
+     on B.
 
-### 4.4 The change itself (retune)
+If a retune fails, the arriving band opens a new channel instead. A band that leaves at the
+pending change is not retried before it.
 
-At a change, with effective boundary B:
-
-1. Bands in both sets keep their slots untouched. No command is sent, and their audio does not
-   glitch.
-2. Each slot freed by a leaving band is paired with an arriving band, in the new entry's
-   priority order. At `B − HANDOVER_LEAD_S` the slot sends
-   `SET mod=usb low_cut=1340 high_cut=1660 freq=<new>`. It is the same connection and the
-   same Kiwi slot.
-3. The sample counter runs on through the retune, so the arriving band inherits the slot's
-   timing anchor. Its first cycle, starting at B, is recorded whole, with no re-anchor on the
-   next minute (today a new connection anchors on the minute after its first audio).
-4. The handover stretch is declared as a gap through `batch_gaps`, which already exists for
-   lost audio:
-   - for the leaving band: [B − lead, B);
-   - for the arriving band: [B, B + settle), covering audio still in flight on the old
-     frequency plus the filter's settling time.
-
-   Noise and decoding treat the stretch as they treat any gap.
-5. If more bands arrive than leave, the extra bands open new connections, as a reconnect does
-   today: `RECONNECT_LEAD_S` before B, anchoring on B. If more leave than arrive, the extra
-   slots close at B, which gives them back to web listeners.
-6. At B the batcher is told:
-   - leaving bands: `set_band_producible(False)`;
-   - arriving bands: `set_band_producible(True, from_epoch=B)`.
-
-   Both calls already exist.
-
-`HANDOVER_LEAD_S` is 2 s to start with. A WSPR or FST4W-120 transmission occupies about +1 s
-to +111 s of the cycle, so the last 8 s carry no signal for W2/F2. F5/F15/F30 windows end on
-B too, and their last seconds are also tail; check this against jt9's FST4W timing. The real
-settle time of a v1.902 Kiwi after a retune is not known. Measure it in the lab (§7) and set
-`settle` from that, likely a few hundred ms.
-
-### 4.5 Fewer channels than bands
+### 4.4 Fewer channels than bands
 
 This happens when the Kiwi refuses a new connection (`too_busy`), or a slot drops and the
 retry is refused.
 
-- The bands without a slot are always the **lowest** priority in the active entry.
-- If a higher-priority band loses its slot, the slot of the lowest-priority band that has one
-  is retuned to it at the next even minute (same handover as §4.4). The low-priority band then
-  waits for a slot like any refused band, and is retried once a cycle as today.
-- Web listeners are still never pre-empted (spec §7b.6). We only move our own slots between
-  our own bands.
+- Just before each cycle boundary, a higher-priority band that is waiting for a channel takes
+  the channel of the lowest-priority band that has one, with the same retune and padding.
+- That band then waits like any refused band and retries on a new connection the next cycle.
+- Web listeners are still never pre-empted (multi-receiver spec §7b.6). Only our own channels
+  move between our own bands.
 
-### 4.6 Timing
+### 4.5 Timing
 
-Scheduling leaves the timing tier alone: it is still the host clock, tied at connect.
+Scheduling leaves the timing tier alone: it is still the host clock. Each band that gets a
+channel, new or retuned, syncs afresh on its first boundary, so no timing carries across a
+retune and the median dt-guard needs no change. A band that stays keeps its timing as today.
 
-- A slot keeps one anchor across its retunes. So a silent short-audio step on that connection
-  (the KPH3 dt steps) now carries across a band change instead of being cleared by a
-  reconnect. The median dt-guard already re-anchors per recorder. After a retune it must
-  judge the slot's timeline, not restart its count from zero for the arriving band.
-- Simplest: the guard's re-anchor acts on the slot (it resets the slot's anchor), and every
-  band on that slot picks it up.
+### 4.6 Upload batcher
+
+The batcher is told each band's periods from every window (the union), and expects a
+scheduled band every 2-minute cycle while it is active. So every scheduled band must include
+W2 or F2 in every window; config validation says so.
 
 ### 4.7 Status and logs
 
@@ -312,38 +299,24 @@ Trials:
 3. A change waits for the longest stopping long-mode window to end.
 4. Priority is the order of bands in the entry.
 
-## 9. Implementation plan
+## 9. As built (wspr-recorder, 2027-01-02)
 
-Six wspr-recorder draft PRs, each small enough to review alone, each leaving main working.
-Then trials, then the sigmond and WD pieces.
+Five draft PRs, reviewed by Michael:
 
-| # | Repo | PR | Behaviour change |
-|---|---|---|---|
-| 1 | wspr-recorder | `kiwi_schedule.py`: parse entries and `band,MODES` tokens; NOAA sunrise/sunset; resolve a day in a zone (DST rules); compute the effective boundary (§4.2). config.py accepts and validates `[[source.schedule]]`, `grid`, `timezone`; rejects it on radiod sources. Pure functions, unit tests. | None: parsed, not used yet |
-| 2 | wspr-recorder | Slot refactor in kiwi_source.py (§4.3): `_Slot` owns channel, resampler, sample counter, anchor; `_Band` points at a slot. `KiwiChannel.retune(freq)` sends the `SET mod=...freq=` line. | None: all existing tests pass unchanged |
-| 3 | wspr-recorder | BandRecorder takes a mode list that changes at an epoch: `set_modes(modes, at_epoch)`; ring sized for the union of modes; a started long mode waits for its next window; confirm no partial long window is decoded. | None without a schedule |
-| 4 | wspr-recorder | The scheduler in KiwiSourceManager (§4.4, §4.5, §4.7): changes at B, retune with the handover gaps, anchor carried to the arriving band, extra slots opened or closed, batcher told, priority reassignment, day re-resolve, status and log lines. Fake-time tests from §7. | Schedules work |
-| 5 | wspr-recorder | dt-guard re-anchors the slot, not just the band (§4.6). | Only after a retune |
-| 6 | wspr-recorder | docs/KIWISDR.md: schedule section; drop "No band scheduling yet". | Docs |
+| Part | PR | What |
+|---|---|---|
+| 1 | #15 | `kiwi_schedule.py` (parsing, sunrise/sunset, day resolution, boundaries) and config checks |
+| 2 | #16 | `KiwiChannel.retune`/`rebind`, `BandRecorder.pad_to_minute_end`, `ChannelSink.pad_to_minute_end` |
+| 3 | #17 | `BandRecorder.set_modes` (modes that change at an epoch), `ring_modes` |
+| 4 | #18 | the scheduler in `KiwiSourceManager`, the batcher's from-epoch drop, `__main__` wiring |
+| 5 | this | docs: KIWISDR.md, CONFIG.md, this section |
 
-Trials, in order:
+The first draft planned six parts: it had a slot refactor and a dt-guard change, and §4.3
+says why neither was needed.
 
-1. **Lab Pi (.85/.86), from a branch build.** 10-minute schedule for 6 h: WAV frame counts,
-   no missing cycles around a change, settle time measured and `settle` set from it. Mine to
-   run; the lab Pi is ours.
-2. **KPH3 (Kiwi72).** A day/night LF schedule for a few days against the fixed week before.
-   It is a software change on KPH, so I ask you before deploying.
-3. **WD parity** on a shared Kiwi, W7WKR-K1 if a second channel is free there (ask Dick
-   first).
+Still to do:
 
-After that:
-
-- **sigmond:** `[[receiver.schedule]]` keys and rendering, with the Phase 4c Kiwi receiver
-  work (today sigmond refuses every Kiwi receiver). A draft PR per your PR-only rule for main.
-- **wsprdaemon:** the wd-to-sigmond.sh converter (§6), including MERG_ expansion for ON5KQ.
-  WD is pushed to master, so I ask before pushing.
-- **ON5KQ** moves only after parity, per the spec.
-
-Who builds: code work on Sigmond normally goes through Michael and the B3-dev session. This
-plan can go to him as it stands, or I can write the wspr-recorder PRs and send each to him for
-review.
+- The three trials in §7, starting with the lab Pi, which also measures the settle time
+  against the 3 s lead.
+- sigmond: `[[receiver.schedule]]` and rendering, with the Phase 4c Kiwi receiver work.
+- wsprdaemon: the wd-to-sigmond.sh converter (§6).
