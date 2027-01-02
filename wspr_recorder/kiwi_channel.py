@@ -128,6 +128,37 @@ class KiwiChannel:
             if t is not None and t is not threading.current_thread():
                 t.join(timeout=5)
 
+    def retune(self, freq_hz: int) -> bool:
+        """Move this open channel to another dial frequency, keeping the
+        Kiwi slot and the connection.  The Kiwi applies it to the audio
+        that follows; audio already in flight is still the old frequency,
+        so the caller retunes a few seconds before the cycle it is for.
+        False when the channel is not configured yet or has ended."""
+        ws = self._ws
+        if not self._configured or self._finished or ws is None:
+            return False
+        try:
+            ws.send(self._tune_command(freq_hz))
+        except Exception:
+            logger.warning("kiwi %s:%s retune to %.3f kHz failed", self.host,
+                           self.port, freq_hz / 1000, exc_info=True)
+            return False
+        self.freq_hz = freq_hz
+        return True
+
+    def rebind(self, *, on_audio: Callable[[np.ndarray, float], None],
+               on_state: Callable[[str, str], None]) -> None:
+        """Send this channel's audio and state to new callbacks (the band
+        the channel now serves).  A frame already being delivered may
+        still reach the old callback; the caller's generation check drops
+        it."""
+        self._on_audio = on_audio
+        self._on_state = on_state
+
+    def _tune_command(self, freq_hz: int) -> str:
+        return (f"SET mod=usb low_cut=1340 high_cut=1660 "
+                f"freq={freq_hz / 1000:.3f}")
+
     # ---- WebSocket handlers --------------------------------------------
 
     def _handle_open(self, ws) -> None:
@@ -192,8 +223,7 @@ class KiwiChannel:
 
     def _configure(self, ws) -> None:
         self._configured = True
-        ws.send(f"SET mod=usb low_cut=1340 high_cut=1660 "
-                f"freq={self.freq_hz / 1000:.3f}")
+        ws.send(self._tune_command(self.freq_hz))
         ws.send("SET agc=0 hang=0 thresh=-100 slope=6 decay=1000 manGain=60")
         ws.send("SET compression=0")
         ws.send(f"SET ident_user={self.user}")
