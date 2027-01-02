@@ -18,4 +18,5 @@
 | [OPERATIONS.md](OPERATIONS.md) ★ | operator/contributor | running it day-to-day: starting/stopping, logs, health, troubleshooting |
 | [REQUIREMENTS.md](REQUIREMENTS.md) | contributor | formal requirements, reconciled to code |
 | [SIGMOND-CONTRACT.md](SIGMOND-CONTRACT.md) ★ | contributor | conformance map to sigmond's CLIENT-CONTRACT |
+| [superpowers/specs/2027-01-02-kiwi-band-schedule-design.md](superpowers/specs/2027-01-02-kiwi-band-schedule-design.md) | contributor | design: band schedules for KiwiSDR sources (being built) |
 | [archive/](archive/README.md) | — | history |
