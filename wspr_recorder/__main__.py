@@ -1936,7 +1936,7 @@ class WsprRecorder:
                 "current_minute_samples": recorder._ring.current_minute_sample_count,
                 "packets_received": recorder.stats.packets_received,
                 "periods_emitted": recorder.stats.periods_emitted,
-                "decode_modes": [m.value for m in recorder._decode_modes],
+                "decode_modes": [m.value for m in recorder.current_modes()],
             }
         return {"bands": bands, "count": len(bands)}
 
