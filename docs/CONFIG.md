@@ -98,6 +98,10 @@ slot). A `[W2]`-only HF band uses ≈ 11 MB; `[W2,F2,F5,F15,F30]` on 2200 m /
 630 m uses ≈ 115 MB per band. See [ARCHITECTURE.md](ARCHITECTURE.md)
 for the sizing rationale.
 
+A KiwiSDR source may instead pick bands by time of day with
+`[[source.schedule]]` entries, including per-window modes; see
+[KIWISDR.md](KIWISDR.md#band-schedule).
+
 Known band names (`WSPR_BANDS` in [config.py](../wspr_recorder/config.py))
 map frequency → directory name (`"20"`, `"80eu"`, `"630"`, etc.);
 unknown frequencies get directory `"<hz>Hz"`.
